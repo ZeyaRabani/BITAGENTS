@@ -39,7 +39,7 @@ export function FibOhlcConsole() {
       id: "intro",
       role: "assistant",
       content:
-        "Connected to the Fibonacci OHLC agent (paper only). Ask for a setup, run a paper trade, or backtest. Default asset is BTC. Risk:reward is 1:3.",
+        "Connected to the BTC Fibonacci Agent (paper only). Ask for a setup, run a paper trade, or backtest. Default asset is BTC. Risk:reward is 1:3.",
     },
   ]);
   const [actions, setActions] = useState<ActionRow[]>([]);
@@ -140,7 +140,7 @@ export function FibOhlcConsole() {
       )}
 
       <div className="grid gap-6 lg:grid-cols-3">
-        <Panel title="Command Fibonacci OHLC" className="lg:col-span-2">
+        <Panel title="Command BTC Fibonacci Agent" className="lg:col-span-2">
           <div className="mb-3 inline-flex border border-signal/50 px-2 py-0.5 font-mono text-[10px] uppercase tracking-[0.14em] text-signal">
             Paper mode
           </div>

@@ -22,16 +22,20 @@ Official Aomi docs:
 | Wallet listing | `/v1/account/wallets` returns Privy SVM + any agent wallets |
 | Spend address | Transfers debit Privy/agent wallet, not the connected Phantom |
 | Transfer path | Agent chat `Send X SOL to <addr>` → stage/simulate → sign → broadcast |
+| Swap / perps | Same agent chat NL → Jupiter (no local Jupiter SDK) |
 | Unattended signing | Agent wallet ask mode (Bypass) so sends need no popup |
 
 Chat commands in the test UI:
 
 - `Show my balance`
 - `Send 0.001 SOL to <solana-address>`
-- `Send 1 USDC to <solana-address>`
+- `Buy USDC with 0.01 SOL` / `Swap 0.01 SOL to USDC on Jupiter`
+- `Open a 2x long SOL-PERP on Jupiter with 0.05 SOL`
 - `Help`
 
-Caps default to `0.05` SOL and `100` tokens (`MAX_SEND_*`).
+Swap/perps are forwarded to `POST /v1/agent/chat` with the bound spend wallet. Venue min size applies (`0.0001 SOL` is often too small).
+
+Caps default to `0.05` SOL and `100` tokens (`MAX_SEND_*`) for the deterministic transfer path.
 
 ---
 
@@ -212,9 +216,38 @@ These are examples from our session; yours may differ after re-provisioning.
 
 ---
 
-## 10. Still open / next
+## 10. Per-agent wallet binding (our DB)
 
-- Prefer newly created agent wallet automatically once listed.
+Aomi wallets and threads are **many-to-many** with no hard bind (Aomi team). We store the pair externally:
+
+| Column | Meaning |
+| --- | --- |
+| `owner_wallet` | User who logged into the app (Phantom session today) |
+| `agent_id` | Marketplace agent id (`dca`, `transfer`, …) |
+| `aomi_wallet_address` | Spend address for that agent |
+| `aomi_wallet_ref` / `aomi_wallet_id` | Aomi `w_…` / agent-wallet uuid when known |
+| `aomi_thread_id` | Optional later: sticky thread for that agent |
+
+SQLite file: `0_aomi_test/backend/.aomi_test.db`  
+Table: `agent_wallet_bindings` (unique on `owner_wallet, agent_id`)
+
+### Test flow
+
+1. Link Privy account (agent + pipeline).
+2. On aomi.chat create Agent wallets as needed (**+ Add a wallet**). Hosted OAuth often cannot `POST` create (401).
+3. In the app pick agent → **Ensure agent wallet** (claims named `0aomi:{id}` or next unbound agent wallet) or paste address → **Bind address**.
+4. `Show my balance` / `Send …` use the bound spend address for the selected agent.
+
+API:
+
+- `GET /agents` - catalog + bindings
+- `POST /agents/{agent_id}/ensure`
+- `POST /agents/{agent_id}/bind` `{ "address": "…" }`
+- `POST /chat` body includes optional `agent_id`
+
+## 11. Still open / next
+
+- Auto-create agent wallets when hosted Aomi exposes a working OAuth create path.
+- Persist `aomi_thread_id` when starting agent chat for a bound agent.
 - Surface `aomi.chat/sign/…` as a clickable action in the chat UI when Manual.
 - Optional: embed Privy widget auth on localhost so product path A matches portal identity without Phantom as the only app login.
-- Confirm Bypass label vs Auto / ask mode naming if the portal UI changes again.

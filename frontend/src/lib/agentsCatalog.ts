@@ -84,7 +84,7 @@ export const FEATURED_AGENTS: MarketplaceAgent[] = [
   {
     id: "fib-ohlc",
     slug: "fib-ohlc",
-    name: "Fibonacci OHLC",
+    name: "BTC Fibonacci Agent",
     category: "Trading",
     description:
       "Chat-driven paper Fibonacci strategy on daily Yahoo OHLC. Prior-day range, 61.8% entry, 1:3 risk reward, longs/shorts. Default BTC. Paper only.",
