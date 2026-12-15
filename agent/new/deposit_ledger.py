@@ -258,43 +258,23 @@ def _parse_inbound_transfers(tx: dict, agent_wallet: str) -> list[dict[str, Any]
 
 
 def get_agent_wallet_info(user_wallet: Optional[str] = None) -> dict[str, Any]:
-    from dca_agent import SOLANA_CLUSTER, SOLANA_RPC, _redact_rpc_url, load_keypair
-    from circle_dca_wallets import circle_dca_enabled, get_dca_agent_wallet_address
+    from dca_agent import SOLANA_CLUSTER, SOLANA_RPC, _redact_rpc_url
+    from aomi_wallets import ensure_aomi_wallet_for_user
 
     user_wallet = (user_wallet or "").strip()
-    wallet = None
-    provider = "local"
-    circle_error = None
-    per_user = False
-
-    if user_wallet and circle_dca_enabled():
+    aomi: dict[str, Any] = {}
+    if user_wallet:
         try:
-            wallet = get_dca_agent_wallet_address(user_wallet)
-            if wallet:
-                provider = "circle"
-                per_user = True
-            else:
-                circle_error = (
-                    "Circle wallet provisioning failed. Check CIRCLE_ENTITY_SECRET is the "
-                    "registered 64-char hex secret (register at Circle Console). "
-                    "Falling back to shared DCA_WALLET_PRIVATE_KEY if configured."
-                )
+            aomi = ensure_aomi_wallet_for_user(user_wallet, "dca")
         except Exception as exc:
-            circle_error = str(exc)
+            aomi = {"error": str(exc), "agent_wallet": None, "configured": False}
 
-    if not wallet:
-        wallet = get_wallet_pubkey()
-        if wallet:
-            provider = "local"
-
-    if not wallet and load_keypair() is None and circle_dca_enabled() and not circle_error:
-        circle_error = "No agent wallet available (Circle failed and no DCA_WALLET_PRIVATE_KEY)."
-
+    wallet = aomi.get("agent_wallet")
     result = {
         "agent_wallet": wallet,
         "configured": bool(wallet),
-        "wallet_provider": provider,
-        "per_user_wallet": per_user,
+        "wallet_provider": "aomi",
+        "per_user_wallet": True,
         "any_spl_token": False,
         "token_resolution": "symbol_or_mint",
         "common_tokens": ["SOL"],
@@ -302,9 +282,14 @@ def get_agent_wallet_info(user_wallet: Optional[str] = None) -> dict[str, Any]:
         "storage": "neon_postgres",
         "cluster": SOLANA_CLUSTER,
         "rpc_url": _redact_rpc_url(SOLANA_RPC),
+        "status": aomi.get("status"),
+        "provisioning": bool(aomi.get("provisioning")),
+        "binding": aomi.get("binding"),
+        "need_device_oauth": aomi.get("need_device_oauth"),
+        "hint": aomi.get("hint"),
     }
-    if circle_error and not per_user:
-        result["circle_error"] = circle_error
+    if aomi.get("error") and not wallet:
+        result["aomi_error"] = aomi.get("error")
     return result
 
 
@@ -550,33 +535,17 @@ def _user_plan_usage_from_plans(
 
 
 def _dca_balance_agent_wallets(user_wallet: str) -> set[str]:
-    """
-    Ledger agent_wallet values that count toward this user's DCA credited balance.
-
-    If a Circle DCA wallet is provisioned, ONLY that address is used so shared-wallet
-    leftovers (and EasyA/HF rows) do not appear on the Circle deposit UI.
-    """
+    """Ledger agent_wallet values that count toward this user's DCA credited balance."""
     user_wallet = (user_wallet or "").strip()
     addresses: set[str] = set()
     try:
-        from circle_dca_wallets import circle_dca_enabled
-        from db import get_user_agent_wallet
+        from aomi_store import get_binding
 
-        if user_wallet and circle_dca_enabled():
-            row = get_user_agent_wallet(user_wallet, "dca")
-            addr = (row or {}).get("agent_wallet_address")
+        if user_wallet:
+            row = get_binding(user_wallet, "dca")
+            addr = (row or {}).get("aomi_wallet_address")
             if addr:
                 addresses.add(str(addr).strip())
-    except Exception:
-        pass
-    if addresses:
-        return addresses
-    try:
-        from dca_agent import load_keypair
-
-        kp = load_keypair()
-        if kp:
-            addresses.add(str(kp.pubkey()))
     except Exception:
         pass
     return {a for a in addresses if a}

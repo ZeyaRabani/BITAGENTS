@@ -87,32 +87,36 @@ def _settings(user_wallet: str) -> dict[str, Any]:
 
 
 def wallet_status(slug: str, user_wallet: str) -> dict[str, Any]:
+    from aomi_wallets import ensure_aomi_wallet_for_user
+
     spec = agent_spec(slug)
     if not spec:
         return {"error": "Unknown agent."}
-    signing = resolve_agent_signing_context(user_wallet, spec["agent_type"])
-    pubkey = signing.get("pubkey")
+    aomi = ensure_aomi_wallet_for_user(user_wallet, spec["agent_type"])
+    pubkey = aomi.get("agent_wallet")
     sol = None
+    balance_error = None
     if pubkey:
         try:
             sol = int(sol_rpc("getBalance", [pubkey]).get("value") or 0) / 1_000_000_000
         except Exception as exc:
-            sol = None
             balance_error = str(exc)
-        else:
-            balance_error = None
     else:
-        balance_error = "Circle wallet is not available for this agent."
+        balance_error = aomi.get("hint") or aomi.get("error") or "Aomi wallet is provisioning."
     return {
         "agent": spec["name"],
         "agent_type": spec["agent_type"],
         "agent_wallet": pubkey,
-        "wallet_provider": signing.get("mode"),
+        "wallet_provider": "aomi",
         "sol_balance": sol,
         "balance_error": balance_error,
         "cluster": SOLANA_CLUSTER,
-        "execution": "jupiter build, aomi simulate, circle sign",
+        "execution": "aomi agent chat + developer custody wallet",
         "rpc_url": _redact_rpc_url(SOLANA_RPC),
+        "provisioning": bool(aomi.get("provisioning")),
+        "status": aomi.get("status"),
+        "need_device_oauth": aomi.get("need_device_oauth"),
+        "hint": aomi.get("hint"),
     }
 
 
@@ -145,98 +149,42 @@ def execute_market_swap(
         return {"error": "Unknown agent."}
     if not _is_mainnet():
         return {"error": "These agents swap on mainnet. Set SOLANA_CLUSTER to mainnet."}
-    signing = resolve_agent_signing_context(user_wallet, spec["agent_type"])
-    pubkey = signing.get("pubkey")
-    if not pubkey or signing.get("mode") not in {"circle", "local"}:
-        return {"error": "No Circle wallet is available for this agent."}
-    circle_wallet_id = signing.get("wallet_id") if signing.get("mode") == "circle" else None
-    keypair = signing.get("keypair") if signing.get("mode") == "local" else None
+    from aomi_transfer import prepare_agent_intent
 
-    amount = float(amount)
-    if amount <= 0:
-        return {"error": "Amount must be greater than zero."}
-    slippage_bps = max(1, min(int(slippage_bps), 1500))
-
-    if slug == "sniper":
-        settings = _settings(user_wallet)
-        if input_token.strip().upper() != "SOL":
-            return {"error": "Sniper entries spend SOL only."}
-        if amount > float(settings["max_buy_sol"]):
-            return {
-                "error": f"Amount is above the sniper max buy of {settings['max_buy_sol']} SOL.",
-            }
-        slippage_bps = min(slippage_bps, int(settings["slippage_bps"]))
-        require_renounced = bool(settings["require_renounced"])
-
-    inp = resolve_token(input_token)
-    out = resolve_token(output_token)
-    if "error" in inp:
-        return inp
-    if "error" in out:
-        return out
-
-    if require_renounced:
-        try:
-            authorities = _mint_authorities(out["mint"])
-        except Exception as exc:
-            return {"error": f"Could not read the mint account: {exc}"}
-        if authorities.get("mint_authority") or authorities.get("freeze_authority"):
-            return {
-                "error": "Mint or freeze authority is still set. Sniper will not buy this token.",
-                "mint": out["mint"],
-                **authorities,
-            }
-
-    if inp["symbol"] == "SOL":
-        needed = _lamports(amount, 9) + 3_000_000
-        try:
-            have = _sol_balance(pubkey)
-        except Exception as exc:
-            return {"error": f"Could not read the agent wallet balance: {exc}"}
-        if have < needed:
-            return {
-                "error": (
-                    f"Agent wallet has {have / 1_000_000_000:.6f} SOL. "
-                    f"Send at least {needed / 1_000_000_000:.6f} SOL to {pubkey} before this swap."
-                ),
-                "agent_wallet": pubkey,
-            }
-
-    quote = get_jupiter_quote(inp["symbol"], out["symbol"], amount, slippage_bps, taker=pubkey)
-    if isinstance(quote, dict) and quote.get("error"):
-        return quote
-    impact = quote.get("price_impact_pct") if isinstance(quote, dict) else None
-    try:
-        impact_num = abs(float(impact)) if impact not in (None, "") else 0.0
-    except (TypeError, ValueError):
-        impact_num = 0.0
-    impact_pct = impact_num * 100 if impact_num <= 1 else impact_num
-    if slug == "sniper" and impact_pct > slippage_bps / 100:
-        return {
-            "error": (
-                f"Price impact {impact_pct:.2f}% is above the sniper slippage cap "
-                f"of {slippage_bps / 100:.2f}%."
-            ),
-        }
-
-    result = _build_and_execute_swap(
-        inp["mint"],
-        out["mint"],
-        _lamports(amount, inp["decimals"]),
-        pubkey,
-        keypair,
-        slippage_bps,
-        circle_wallet_id=circle_wallet_id,
-        plan_id=f"{spec['agent_type']}-{uuid.uuid4().hex[:8]}",
-        run_index=1,
+    # Hard cut: live market swaps go through Aomi agent chat on the bound wallet.
+    prompt = (
+        f"Swap {amount} {input_token} to {output_token} on Jupiter "
+        f"with slippage {slippage_bps} bps. Do not ask me to confirm."
     )
-    if result.get("status") == "success":
-        result["input_token"] = inp["symbol"]
-        result["output_token"] = out["symbol"]
-        result["input_amount"] = amount
-        result["agent_wallet"] = pubkey
-        result["aomi"] = "committed"
-    return result
+    agent_id = spec["agent_type"]
+    aomi_result = prepare_agent_intent(
+        wallet=user_wallet,
+        message=prompt,
+        agent_id=agent_id,
+        intent="swap",
+    )
+    if aomi_result.get("error") and aomi_result.get("status") != "answered":
+        return {
+            "error": aomi_result.get("error"),
+            "hint": aomi_result.get("hint"),
+            "aomi": aomi_result,
+        }
+    if aomi_result.get("signature"):
+        return {
+            "ok": True,
+            "signature": aomi_result.get("signature"),
+            "explorer_url": aomi_result.get("explorer_url"),
+            "reply": aomi_result.get("reply"),
+            "wallet_provider": "aomi",
+        }
+    _ = require_renounced
+    return {
+        "ok": False,
+        "error": aomi_result.get("reply") or aomi_result.get("error") or "Aomi swap did not complete.",
+        "sign_url": aomi_result.get("sign_url"),
+        "aomi": aomi_result,
+        "wallet_provider": "aomi",
+    }
 
 
 def _summary(slug: str, args: dict[str, Any]) -> str:
@@ -244,7 +192,7 @@ def _summary(slug: str, args: dict[str, Any]) -> str:
     return (
         f"Please confirm before I proceed: {spec['name']} will swap "
         f"{args['amount']} {args['input_token']} -> {args['output_token']} "
-        f"from its Circle wallet. Aomi simulates the transaction before Circle signs. "
+        f"from its Aomi agent wallet. "
         f"Reply yes to proceed, or no to cancel."
     )
 

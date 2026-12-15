@@ -19,9 +19,14 @@ export type UserDepositBalances = {
 export type AgentWalletInfo = {
   agent_wallet: string | null;
   configured: boolean;
-  wallet_provider?: "circle" | "local";
+  wallet_provider?: "aomi" | "circle" | "local";
   per_user_wallet?: boolean;
   circle_error?: string;
+  aomi_error?: string;
+  hint?: string;
+  provisioning?: boolean;
+  status?: string;
+  need_device_oauth?: boolean;
   any_spl_token?: boolean;
   common_tokens?: string[];
   /** @deprecated use common_tokens */

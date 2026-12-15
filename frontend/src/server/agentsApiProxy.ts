@@ -454,4 +454,40 @@ export async function readJsonBody(request: Request): Promise<Record<string, unk
   }
 }
 
+export async function proxyAomiStatus(authToken: string): Promise<Response> {
+  return fetch(`${getAgentsBaseUrl()}/aomi/status`, {
+    cache: "no-store",
+    headers: buildHeaders(authToken),
+  });
+}
+
+export async function proxyAomiDeviceStart(authToken: string): Promise<Response> {
+  return fetch(`${getAgentsBaseUrl()}/aomi/device/start`, {
+    method: "POST",
+    cache: "no-store",
+    headers: buildHeaders(authToken),
+  });
+}
+
+export async function proxyAomiDeviceFinish(
+  authToken: string,
+  loginId: string
+): Promise<Response> {
+  return fetch(`${getAgentsBaseUrl()}/aomi/device/finish`, {
+    method: "POST",
+    cache: "no-store",
+    headers: buildHeaders(authToken, { "Content-Type": "application/json" }),
+    body: JSON.stringify({ login_id: loginId }),
+    signal: AbortSignal.timeout(150_000),
+  });
+}
+
+export async function proxyAomiSync(authToken: string): Promise<Response> {
+  return fetch(`${getAgentsBaseUrl()}/aomi/sync`, {
+    method: "POST",
+    cache: "no-store",
+    headers: buildHeaders(authToken),
+  });
+}
+
 export { getAuthToken, getAgentsBaseUrl, buildHeaders };

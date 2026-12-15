@@ -99,7 +99,7 @@ export function DcaAgentDeposit({
     }
     void fetchAgentWallet(authToken).then((info) => {
       setAgentWallet(info?.agent_wallet ?? null);
-      setCircleError(info?.circle_error ?? null);
+      setCircleError(info?.aomi_error ?? info?.circle_error ?? info?.hint ?? null);
     });
   }, [authToken]);
 

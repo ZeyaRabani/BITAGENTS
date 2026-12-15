@@ -263,6 +263,16 @@ def require_wallet_session(
     return wallet
 
 
+from aomi_routes import attach_aomi_routes
+from aomi_store import ensure_aomi_schema
+
+try:
+    ensure_aomi_schema()
+except Exception as _aomi_schema_exc:
+    print(f"Aomi schema init deferred: {_aomi_schema_exc}")
+
+attach_aomi_routes(app, require_wallet_session)
+
 app.include_router(
     create_strategy_router(
         require_wallet_session,
@@ -545,29 +555,27 @@ def dca_chat(
     body: ChatRequest,
     auth_wallet: str = Depends(require_wallet_session),
 ) -> ChatResponse:
+    from aomi_agent_chat import run_aomi_marketplace_chat
+
     session_id = body.session_id or str(uuid.uuid4())
     access_error = assert_chat_session_access(session_id, auth_wallet)
     if access_error:
         raise HTTPException(status_code=403, detail=access_error)
-    history = load_chat_history(session_id)
     user_message = body.message.strip()
     try:
-        reply, history, actions = run_agent_with_actions(
-            user_message,
-            history,
+        result = run_aomi_marketplace_chat(
             user_wallet=auth_wallet,
+            message=user_message,
+            agent_id="dca",
             session_id=session_id,
         )
-    except requests.exceptions.ConnectionError as exc:
-        raise HTTPException(status_code=503, detail="Cannot reach OpenRouter.") from exc
-    except requests.exceptions.HTTPError as exc:
-        raise HTTPException(status_code=502, detail=f"LLM error: {exc}") from exc
-    except RuntimeError as exc:
-        raise HTTPException(status_code=503, detail=str(exc)) from exc
     except Exception as exc:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
-    append_chat_messages(session_id, user_message, reply, actions, user_wallet=auth_wallet)
-    return ChatResponse(reply=reply, session_id=session_id, actions=actions)
+    reply = str(result.get("reply") or "")
+    actions = result.get("actions") or []
+    sid = str(result.get("session_id") or session_id)
+    append_chat_messages(sid, user_message, reply, actions, user_wallet=auth_wallet)
+    return ChatResponse(reply=reply, session_id=sid, actions=actions)
 
 
 @app.delete("/chat/{session_id}")
@@ -582,32 +590,30 @@ def clear_dca_session(
 
 
 def _market_chat(slug: str, body: ChatRequest, auth_wallet: str) -> ChatResponse:
+    from aomi_agent_chat import run_aomi_marketplace_chat
+
     if slug not in AGENTS:
         raise HTTPException(status_code=404, detail="Unknown agent.")
     session_id = body.session_id or str(uuid.uuid4())
     access_error = assert_chat_session_access(session_id, auth_wallet)
     if access_error:
         raise HTTPException(status_code=403, detail=access_error)
-    history = load_chat_history(session_id)
     user_message = body.message.strip()
+    agent_id = "hedge_fund" if slug == "hedge-fund" else slug.replace("-", "_")
     try:
-        reply, _history, actions = run_market_agent(
-            slug,
-            user_message,
-            history,
+        result = run_aomi_marketplace_chat(
             user_wallet=auth_wallet,
+            message=user_message,
+            agent_id=agent_id,
             session_id=session_id,
         )
-    except requests.exceptions.ConnectionError as exc:
-        raise HTTPException(status_code=503, detail="Cannot reach OpenRouter.") from exc
-    except requests.exceptions.HTTPError as exc:
-        raise HTTPException(status_code=502, detail=f"LLM error: {exc}") from exc
-    except RuntimeError as exc:
-        raise HTTPException(status_code=503, detail=str(exc)) from exc
     except Exception as exc:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
-    append_chat_messages(session_id, user_message, reply, actions, user_wallet=auth_wallet)
-    return ChatResponse(reply=reply, session_id=session_id, actions=actions)
+    reply = str(result.get("reply") or "")
+    actions = result.get("actions") or []
+    sid = str(result.get("session_id") or session_id)
+    append_chat_messages(sid, user_message, reply, actions, user_wallet=auth_wallet)
+    return ChatResponse(reply=reply, session_id=sid, actions=actions)
 
 
 @app.get("/hedge-fund/health")

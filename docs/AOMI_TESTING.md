@@ -90,25 +90,21 @@ Phantom connected on localhost is a separate key and often a separate Aomi accou
 3. Every send still needs Phantom approval.
 4. `/v1/account/wallets` on this token does **not** show the Privy provisioned address.
 
-### B. Device OAuth (Link Privy account) - what works for listing + agent chat
+### B. Link Privy account (developer) - device code on `/oauth/device`
 
-1. Sign in with Phantom (local session only).
-2. Click **Link Privy account**.
-3. Approve **both** device codes on aomi.chat while logged in with **Privy**:
-   - **agent** - scopes `agent:read agent:write agent:actions:resolve` (lists wallets, agent chat)
-   - **pipeline** - scopes `pipeline:catalog pipeline:execute` (stage/simulate/commit)
-4. `Show my balance` should list Privy SVM (and agent wallets once created).
+1. Sign in with Phantom (local session only; must be `DEVELOPER_WALLET`).
+2. Click **Link Privy account** - the app starts an **agent** device code.
+3. Open the approve link (`https://aomi.chat/oauth/device?...`) while signed in with **Privy**. Keep the app tab open; it polls automatically.
+4. When linked, click **Ensure agent wallet**.
 
-Device codes are single-use. If you see `invalid_grant`, start Link Privy account again and approve fresh codes.
-
-OAuth resources are exact: an agent token is for `/v1/agent` (and can list wallets with `agent:read`); a pipeline token is for `/v1/pipeline`. Register one client per resource.
+**Notes:** `https://aomi.chat/device-auth` (CLI Privy PKCE page) is **not deployed** (404). Use `/oauth/device` only. Self-registered clients must use `aomi:read|act|execute` scopes (legacy `agent:*` are `invalid_scope`). If token mint returns empty HTTP 500 after approve, that is an Aomi server bug - Link again for a fresh code.
 
 ### C. Origin gotcha (important)
 
 Device-OAuth calls fail with `401 invalid_token` if the request sends `Origin: http://localhost:3001`.
 
 - Widget SIWS endpoints: use the local widget origin.
-- Agent / account / pipeline REST: use `Origin: https://aomi.chat` (or omit localhost Origin).
+- Agent / account / pipeline REST: use `Origin: https://aomi.chat` matching `AOMI_API_URL` (or omit localhost Origin).
 
 `0_aomi_test` splits `_widget_headers` vs `_api_headers` for this.
 
@@ -152,14 +148,20 @@ Phantom cannot sign Privy or agent keys. Do not expect a Phantom popup to move f
 
 ## 5. Unattended sends (no approval popup)
 
-1. On aomi.chat (Privy login), Settings → Account.
-2. Under **Agent wallets**, click **+ Add a wallet** if empty → create SVM agent wallet.
-3. Expand that agent wallet → set ask mode to Bypass / Auto after any **Enable automatic signing** step the UI shows.
-4. Fund the **agent** address only with what automation should spend.
-5. In `0_aomi_test`, Link Privy account (agent + pipeline) → `Show my balance` should prefer the agent wallet.
-6. `Send 0.001 SOL to <addr>` should go through agent chat without Phantom.
+Preferred (developer-custody automation):
 
-If Agent wallets still says “None yet”, Bypass will not appear on Privy sign-in rows. That is expected in the current portal UI.
+1. Sign in as `DEVELOPER_WALLET` → **Link Privy account** (approve agent + pipeline on aomi.chat while on Privy, then **I've approved both**).
+2. Click **Ensure wallet** for an agent (or have a client do it). Backend tries:
+   - `POST /v1/account/agent-wallets` (named `0aomi:{agent_id}`)
+   - `PUT /v1/account/connections/portal/wallets` with `lane: instant`
+   - bind the SVM address in our DB for that `(client, agent_id)`
+3. Fund the assigned agent address.
+4. `Send 0.001 SOL to <addr>` should complete without a Phantom popup when instant is live.
+
+Fallback if create returns `portal_session_required`:
+
+1. On aomi.chat (Privy), Settings → Account → **+ Add a wallet** (SVM).
+2. Click Ensure / Sync again - we set instant via API when possible and auto-bind.
 
 ---
 
@@ -184,7 +186,7 @@ If Agent wallets still says “None yet”, Bypass will not appear on Privy sign
 | Device OAuth yes, Privy wallets `0` | API calls used localhost Origin | Use Aomi API Origin for OAuth REST |
 | Agent OAuth yes but spend = Phantom | Same Origin 401; empty wallet list | Same as above |
 | `422` on `/v1/agent/chat` | Invalid `userState.svm.capabilities` | Use `can_sign_*` / `can_send_*` enums |
-| `invalid_grant` on device poll | Re-polling a redeemed device code | Fresh Link Privy account |
+| `invalid_grant` / empty HTTP 500 on device token mint | Aomi burns device code after `/oauth2/token` 500 | Use **Link Privy account** browser PKCE (not device codes) |
 | No Bypass in Settings → Account | Looking at Sign-in wallets | Create **Agent wallet**; ask mode is there |
 | Transfer ready but not sent | Manual signing policy | Sign via `aomi.chat/sign/…` or enable Bypass on agent wallet |
 | Funded Phantom, Privy balance `0` | Wrong key | Fund Privy/agent spend address |
@@ -196,9 +198,9 @@ If Agent wallets still says “None yet”, Bypass will not appear on Privy sign
 
 | Call | Token | Role |
 | --- | --- | --- |
-| `GET /v1/account/wallets` | Agent (`agent:read`) | List embedded/browser/agent wallets |
-| `POST /v1/agent/chat` | Agent (`agent:write`) | Natural-language transfer turn |
-| `GET /v1/agent/chat/{session}` | Agent (`agent:read`) | Poll events / commits |
+| `GET /v1/account/wallets` | Agent (`aomi:*`) | List embedded/browser/agent wallets |
+| `POST /v1/agent/chat` | Agent (`aomi:*`) | Natural-language transfer turn |
+| `GET /v1/agent/chat/{session}` | Agent (`aomi:*`) | Poll events / commits |
 | `POST /v1/pipeline/svm/stage` (+ simulate/commit) | Pipeline | Gate unsigned txs (Phantom path) |
 | Device code + token | Per-resource OAuth client | Bind localhost app to Privy portal user |
 
@@ -216,38 +218,36 @@ These are examples from our session; yours may differ after re-provisioning.
 
 ---
 
-## 10. Per-agent wallet binding (our DB)
+## 10. Developer-custody + per-client bindings (our DB)
 
-Aomi wallets and threads are **many-to-many** with no hard bind (Aomi team). We store the pair externally:
+Aomi wallets/threads are many-to-many. We assign unique spend addresses from the **developer** Aomi agent-wallet pool.
+
+| Env | Meaning |
+| --- | --- |
+| `DEVELOPER_WALLET` | Phantom that may Link Privy and owns the agent-wallet pool |
 
 | Column | Meaning |
 | --- | --- |
-| `owner_wallet` | User who logged into the app (Phantom session today) |
-| `agent_id` | Marketplace agent id (`dca`, `transfer`, …) |
-| `aomi_wallet_address` | Spend address for that agent |
-| `aomi_wallet_ref` / `aomi_wallet_id` | Aomi `w_…` / agent-wallet uuid when known |
-| `aomi_thread_id` | Optional later: sticky thread for that agent |
+| `owner_wallet` | Client (or developer) Phantom |
+| `agent_id` | Marketplace agent (`dca`, `transfer`, `jupiter`) |
+| `status` | `provisioning` \| `ready` |
+| `aomi_wallet_address` | Unique spend address (null while provisioning) |
 
-SQLite file: `0_aomi_test/backend/.aomi_test.db`  
-Table: `agent_wallet_bindings` (unique on `owner_wallet, agent_id`)
-
-### Test flow
-
-1. Link Privy account (agent + pipeline).
-2. On aomi.chat create Agent wallets as needed (**+ Add a wallet**). Hosted OAuth often cannot `POST` create (401).
-3. In the app pick agent → **Ensure agent wallet** (claims named `0aomi:{id}` or next unbound agent wallet) or paste address → **Bind address**.
-4. `Show my balance` / `Send …` use the bound spend address for the selected agent.
+While `provisioning`, UI/API message: **Initialising (or provisioning) agent wallet**.  
+`POST /agents/{agent_id}/ensure` tries API create + `instant` + DB bind.  
+`POST /agents/sync` claims any **new unbound** Aomi agent wallet for the oldest pending `(client, agent_id)` and sets instant when possible.
 
 API:
 
-- `GET /agents` - catalog + bindings
-- `POST /agents/{agent_id}/ensure`
-- `POST /agents/{agent_id}/bind` `{ "address": "…" }`
-- `POST /chat` body includes optional `agent_id`
+- `GET /agents` / `GET /wallet?agent_id=`
+- `POST /agents/{agent_id}/ensure` (create + instant + bind)
+- `POST /agents/sync`
+- `POST /aomi/device/*` (developer only)
+- `POST /chat` with `agent_id` (uses developer OAuth + assigned address)
 
 ## 11. Still open / next
 
-- Auto-create agent wallets when hosted Aomi exposes a working OAuth create path.
+- If hosted create keeps returning `portal_session_required` for device OAuth, need Aomi partner/session credential (local stack already works via `aomi_bridge`).
 - Persist `aomi_thread_id` when starting agent chat for a bound agent.
 - Surface `aomi.chat/sign/…` as a clickable action in the chat UI when Manual.
 - Optional: embed Privy widget auth on localhost so product path A matches portal identity without Phantom as the only app login.
