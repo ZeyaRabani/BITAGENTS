@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import threading
 import time
 import uuid
@@ -127,6 +128,11 @@ SCHEMA_STATEMENTS = [
     )
     """,
     "CREATE INDEX IF NOT EXISTS idx_chat_sessions_user_wallet ON chat_sessions (user_wallet)",
+    "ALTER TABLE chat_sessions ADD COLUMN IF NOT EXISTS agent_id VARCHAR(64)",
+    "CREATE INDEX IF NOT EXISTS idx_chat_sessions_wallet_agent ON chat_sessions (user_wallet, agent_id)",
+    # Aomi's own conversation id (opaque string, not a UUID) for the agent turn this
+    # session continues. Kept apart from chat_sessions.id, which is our stable UUID.
+    "ALTER TABLE chat_sessions ADD COLUMN IF NOT EXISTS aomi_session_id VARCHAR(160)",
     """
     CREATE TABLE IF NOT EXISTS chat_messages (
         id              BIGSERIAL PRIMARY KEY,
@@ -1494,37 +1500,89 @@ def insert_ledger_entry(record: dict[str, Any]) -> bool:
 
 
 # ─── Chat sessions ────────────────────────────────────────────────────────────
+#
+# chat_sessions.id is a UUID we generate (`uuid.uuid4()`), stable for the life of
+# the conversation and the only id the frontend ever sees as `session_id`.
+# chat_sessions.aomi_session_id is Aomi's own, opaque conversation id (not a
+# UUID) used only to continue the agent turn on Aomi's side. The two must never
+# be conflated: writing Aomi's id into the UUID `id` column throws a Postgres
+# "invalid input syntax for type uuid" error, which previously bubbled up as a
+# 500 on the very next request (and silently dropped history on the first one).
 
-def ensure_chat_session(session_id: str, user_wallet: Optional[str] = None) -> str:
+_UUID_RE = re.compile(
+    r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", re.I
+)
+
+
+def _is_valid_chat_session_id(session_id: str) -> bool:
+    return bool(_UUID_RE.match((session_id or "").strip()))
+
+
+def ensure_chat_session(
+    session_id: str,
+    user_wallet: Optional[str] = None,
+    agent_id: Optional[str] = None,
+    aomi_session_id: Optional[str] = None,
+) -> str:
     init_db()
     sid = session_id.strip()
+    if not _is_valid_chat_session_id(sid):
+        return sid
     with get_conn() as conn:
         with conn.cursor() as cur:
             cur.execute(
                 """
-                INSERT INTO chat_sessions (id, user_wallet)
-                VALUES (%s, %s)
+                INSERT INTO chat_sessions (id, user_wallet, agent_id, aomi_session_id)
+                VALUES (%s, %s, %s, %s)
                 ON CONFLICT (id) DO UPDATE SET
                     user_wallet = COALESCE(EXCLUDED.user_wallet, chat_sessions.user_wallet),
+                    agent_id = COALESCE(EXCLUDED.agent_id, chat_sessions.agent_id),
+                    aomi_session_id = COALESCE(EXCLUDED.aomi_session_id, chat_sessions.aomi_session_id),
                     updated_at = NOW()
                 """,
-                (sid, user_wallet.strip() if user_wallet else None),
+                (
+                    sid,
+                    user_wallet.strip() if user_wallet else None,
+                    agent_id.strip() if agent_id else None,
+                    aomi_session_id.strip() if aomi_session_id else None,
+                ),
             )
     return sid
 
 
 def get_chat_session_owner(session_id: str) -> Optional[str]:
     init_db()
+    sid = (session_id or "").strip()
+    if not _is_valid_chat_session_id(sid):
+        return None
     with get_conn() as conn:
         with conn.cursor() as cur:
             cur.execute(
                 "SELECT user_wallet FROM chat_sessions WHERE id = %s",
-                (session_id.strip(),),
+                (sid,),
             )
             row = cur.fetchone()
     if not row:
         return None
     return row.get("user_wallet")
+
+
+def get_aomi_session_id(session_id: str) -> Optional[str]:
+    """Look up the stored Aomi conversation id for our stable chat session id."""
+    init_db()
+    sid = (session_id or "").strip()
+    if not _is_valid_chat_session_id(sid):
+        return None
+    with get_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT aomi_session_id FROM chat_sessions WHERE id = %s",
+                (sid,),
+            )
+            row = cur.fetchone()
+    if not row:
+        return None
+    return row.get("aomi_session_id")
 
 
 def assert_chat_session_access(session_id: str, user_wallet: str) -> Optional[str]:
@@ -1535,8 +1593,39 @@ def assert_chat_session_access(session_id: str, user_wallet: str) -> Optional[st
     return None
 
 
+def get_chat_session_access_and_aomi_id(
+    session_id: str, user_wallet: str
+) -> tuple[Optional[str], Optional[str]]:
+    """One round trip version of assert_chat_session_access + get_aomi_session_id.
+
+    Each chat turn used to open two separate Neon connections for these two
+    lookups; combined into one query, one connection. Returns
+    (access_error, prior_aomi_session_id).
+    """
+    init_db()
+    sid = (session_id or "").strip()
+    if not _is_valid_chat_session_id(sid):
+        return None, None
+    with get_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT user_wallet, aomi_session_id FROM chat_sessions WHERE id = %s",
+                (sid,),
+            )
+            row = cur.fetchone()
+    if not row:
+        return None, None
+    owner = row.get("user_wallet")
+    if owner and owner != (user_wallet or "").strip():
+        return "This chat session belongs to another wallet.", None
+    return None, row.get("aomi_session_id")
+
+
 def load_chat_history(session_id: str) -> list[dict[str, Any]]:
     init_db()
+    sid = (session_id or "").strip()
+    if not _is_valid_chat_session_id(sid):
+        return []
     with get_conn() as conn:
         with conn.cursor() as cur:
             cur.execute(
@@ -1545,7 +1634,7 @@ def load_chat_history(session_id: str) -> list[dict[str, Any]]:
                 WHERE session_id = %s
                 ORDER BY created_at ASC, id ASC
                 """,
-                (session_id,),
+                (sid,),
             )
             rows = cur.fetchall()
     return [{"role": row["role"], "content": row["content"]} for row in rows]
@@ -1557,9 +1646,16 @@ def append_chat_messages(
     assistant_content: str,
     actions: Optional[list[dict[str, Any]]] = None,
     user_wallet: Optional[str] = None,
+    agent_id: Optional[str] = None,
+    aomi_session_id: Optional[str] = None,
 ) -> None:
     init_db()
-    ensure_chat_session(session_id, user_wallet)
+    sid = (session_id or "").strip()
+    if not _is_valid_chat_session_id(sid):
+        # Never persist chat history under a non-UUID id (e.g. an Aomi session
+        # id passed in by mistake) - it would fail the UUID column and raise.
+        return
+    ensure_chat_session(sid, user_wallet, agent_id, aomi_session_id)
     with get_conn() as conn:
         with conn.cursor() as cur:
             cur.execute(
@@ -1567,26 +1663,123 @@ def append_chat_messages(
                 INSERT INTO chat_messages (session_id, role, content)
                 VALUES (%s, 'user', %s)
                 """,
-                (session_id, user_content),
+                (sid, user_content),
             )
             cur.execute(
                 """
                 INSERT INTO chat_messages (session_id, role, content, actions)
                 VALUES (%s, 'assistant', %s, %s)
                 """,
-                (session_id, assistant_content, Json(actions or [])),
+                (sid, assistant_content, Json(actions or [])),
             )
             cur.execute(
-                "UPDATE chat_sessions SET updated_at = NOW(), user_wallet = COALESCE(%s, user_wallet) WHERE id = %s",
-                (user_wallet.strip() if user_wallet else None, session_id),
+                """
+                UPDATE chat_sessions
+                SET updated_at = NOW(),
+                    user_wallet = COALESCE(%s, user_wallet),
+                    agent_id = COALESCE(%s, agent_id),
+                    aomi_session_id = COALESCE(%s, aomi_session_id)
+                WHERE id = %s
+                """,
+                (
+                    user_wallet.strip() if user_wallet else None,
+                    agent_id.strip() if agent_id else None,
+                    aomi_session_id.strip() if aomi_session_id else None,
+                    sid,
+                ),
             )
+
+
+def get_latest_chat_session(user_wallet: str, agent_id: str) -> Optional[dict[str, Any]]:
+    """Return the most recently active chat session (+ history) for a wallet/agent pair."""
+    init_db()
+    with get_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT id, aomi_session_id FROM chat_sessions
+                WHERE user_wallet = %s AND agent_id = %s
+                ORDER BY updated_at DESC
+                LIMIT 1
+                """,
+                (user_wallet.strip(), agent_id.strip()),
+            )
+            row = cur.fetchone()
+    if not row:
+        return None
+    session_id = str(row["id"])
+    return {
+        "session_id": session_id,
+        "aomi_session_id": row.get("aomi_session_id"),
+        "messages": load_chat_history(session_id),
+    }
+
+
+def resolve_sticky_chat_session(
+    user_wallet: str,
+    agent_id: str,
+    preferred_session_id: Optional[str] = None,
+) -> tuple[str, Optional[str]]:
+    """One stable marketplace chat session per (wallet, agent).
+
+    Ignores a fresh frontend UUID when this user already has a session for the
+    agent, so close/reopen continues the same Aomi conversation. Returns
+    ``(session_uuid, aomi_session_id)``.
+    """
+    import uuid as _uuid
+
+    wallet = user_wallet.strip()
+    agent = agent_id.strip()
+    preferred = (preferred_session_id or "").strip()
+
+    # Prefer the sticky Aomi thread stored on the wallet binding.
+    binding_thread: Optional[str] = None
+    try:
+        from aomi_store import get_binding_thread_id
+
+        binding_thread = get_binding_thread_id(wallet, agent)
+    except Exception:
+        binding_thread = None
+
+    latest = get_latest_chat_session(wallet, agent)
+    if latest and latest.get("session_id"):
+        sid = str(latest["session_id"])
+        aomi_sid = binding_thread or latest.get("aomi_session_id")
+        return sid, str(aomi_sid).strip() if aomi_sid else None
+
+    # First conversation for this pair.
+    if preferred and _is_valid_chat_session_id(preferred):
+        err, _ = get_chat_session_access_and_aomi_id(preferred, wallet)
+        if err:
+            preferred = ""
+    sid = preferred if preferred and _is_valid_chat_session_id(preferred) else str(_uuid.uuid4())
+    ensure_chat_session(sid, wallet, agent, binding_thread)
+    return sid, binding_thread
+
+
+def delete_chat_sessions_for_agent(user_wallet: str, agent_id: str) -> int:
+    """Drop every marketplace chat session for this wallet/agent pair."""
+    init_db()
+    with get_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                DELETE FROM chat_sessions
+                WHERE user_wallet = %s AND agent_id = %s
+                """,
+                (user_wallet.strip(), agent_id.strip()),
+            )
+            return int(cur.rowcount or 0)
 
 
 def delete_chat_session(session_id: str) -> bool:
     init_db()
+    sid = (session_id or "").strip()
+    if not _is_valid_chat_session_id(sid):
+        return False
     with get_conn() as conn:
         with conn.cursor() as cur:
-            cur.execute("DELETE FROM chat_sessions WHERE id = %s", (session_id,))
+            cur.execute("DELETE FROM chat_sessions WHERE id = %s", (sid,))
             return cur.rowcount > 0
 
 

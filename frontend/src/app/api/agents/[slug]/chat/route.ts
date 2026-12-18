@@ -1,6 +1,9 @@
 import { NextResponse } from "next/server";
 import { getAuthToken, isMarketAgentSlug, proxyMarketAgentChat } from "@/server/agentsApiProxy";
 
+// Aomi chat long-polls for agent replies; keep the route alive for the full turn.
+export const maxDuration = 120;
+
 export async function POST(
   request: Request,
   { params }: { params: Promise<{ slug: string }> }
@@ -45,10 +48,23 @@ export async function POST(
     return NextResponse.json(data, { status: res.status });
   } catch (err) {
     const detail = err instanceof Error ? err.message : "Cannot reach the agent API";
+    const timedOut = /abort|timed?\s*out|timeout|TimeoutError/i.test(detail);
+    // Soft-timeout: Aomi often already has the message; UI polls /chat/poll.
+    if (timedOut) {
+      return NextResponse.json(
+        {
+          reply: "",
+          pending: true,
+          status_hint: "Message sent. Waiting for Aomi…",
+          session_id: body.session_id || null,
+        },
+        { status: 200 }
+      );
+    }
     return NextResponse.json(
       {
         error: "Cannot reach the agent API",
-        detail: `${detail}. Start the agent locally: cd agent/new && python agents_api.py`,
+        detail: `${detail}. Check AGENTS_API_URL and that the Render agents API is up.`,
       },
       { status: 503 }
     );

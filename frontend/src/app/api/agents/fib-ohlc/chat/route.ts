@@ -28,9 +28,18 @@ export async function POST(request: Request) {
     const data = await res.json().catch(() => ({}));
     return NextResponse.json(data, { status: res.status });
   } catch (err) {
-    return NextResponse.json(
-      { error: err instanceof Error ? err.message : "Cannot reach agent API" },
-      { status: 503 }
-    );
+    const detail = err instanceof Error ? err.message : "Cannot reach agent API";
+    if (/abort|timed?\s*out|timeout|TimeoutError/i.test(detail)) {
+      return NextResponse.json(
+        {
+          reply: "",
+          pending: true,
+          status_hint: "Message sent. Waiting for Aomi…",
+          session_id: body.session_id || null,
+        },
+        { status: 200 }
+      );
+    }
+    return NextResponse.json({ error: detail }, { status: 503 });
   }
 }

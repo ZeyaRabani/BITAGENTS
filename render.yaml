@@ -5,6 +5,7 @@
 # native Python Web Service with root directory `agent/new`, build command
 # `pip install -r requirements.txt`, and start command
 # `uvicorn agents_api:app --host 0.0.0.0 --port $PORT`.
+# DO NOT use `dca_api` — that module was removed; unified app is agents_api.
 #
 # IMPORTANT: prefer numInstances: 1 for now — Hedge Fund paper monitor + in-memory
 # research caches are still process-local. DCA/Volume/EasyA schedulers use
@@ -48,11 +49,18 @@ services:
         sync: false
       - key: BITAGENTS_PUBLIC_URL
         sync: false
+      # Aomi developer custody (marketplace DCA / HF / sniper wallets + chat)
+      - key: DEVELOPER_WALLET
+        sync: false
+      - key: AOMI_API_URL
+        value: https://staging.aomi.chat
+      - key: AOMI_PORTAL_URL
+        value: https://staging.aomi.chat
       - key: TOKEN_RESEARCH_CACHE_TTL_SECONDS
         value: "900"
       - key: WALLET_MONITORING_CACHE_TTL_SECONDS
         value: "900"
-      # Optional wallet keys — set in dashboard when enabling live trading agents
+      # Optional wallet keys — set in dashboard when enabling non-Aomi agents
       - key: DCA_WALLET_PRIVATE_KEY
         sync: false
       - key: VOLUME_AGENT_WALLET_PRIVATE_KEY

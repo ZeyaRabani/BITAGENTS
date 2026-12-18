@@ -10,7 +10,11 @@ import {
 } from "@/lib/dcaActionResults";
 import { mapApiActions, type AgentAction } from "@/lib/dcaAgentClient";
 import { useDcaWalletAuth } from "@/hooks/useDcaWalletAuth";
+import { useChatHistory } from "@/hooks/useChatHistory";
+import { sendAomiAgentChat } from "@/lib/aomiChatClient";
 import { useWallet } from "@solana/wallet-adapter-react";
+
+const HISTORY_PREVIEW_COUNT = 4;
 
 type ChatMessage = {
   id: string;
@@ -42,19 +46,61 @@ export function MarketAgentConsole({
   const [input, setInput] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [sessionId, setSessionId] = useState<string | undefined>();
+  const agentId = slug === "hedge-fund" ? "hedge_fund" : slug;
+  const { sessionId, setSessionId, history, loaded: historyLoaded, clearHistory } =
+    useChatHistory(agentId, token);
   const [messages, setMessages] = useState<ChatMessage[]>([
     { id: "intro", role: "assistant", content: intro },
   ]);
+  // Snapshot of Aomi history at page open - live user/agent turns are separate.
+  const [openedHistoryCount, setOpenedHistoryCount] = useState(0);
+  const [historyExpanded, setHistoryExpanded] = useState(false);
   const [actions, setActions] = useState<AgentAction[]>([]);
   const [wallet, setWallet] = useState<AgentWallet | null>(null);
   const [confirmOpen, setConfirmOpen] = useState(false);
   const [confirmMessage, setConfirmMessage] = useState<string | null>(null);
+  const [statusHint, setStatusHint] = useState<string | null>(null);
   const chatEndRef = useRef<HTMLDivElement>(null);
+  const historyBootstrapped = useRef(false);
 
   useEffect(() => {
     chatEndRef.current?.scrollIntoView({ behavior: "smooth" });
   }, [messages, busy]);
+
+  useEffect(() => {
+    if (!historyLoaded || historyBootstrapped.current) return;
+    historyBootstrapped.current = true;
+    setOpenedHistoryCount(history.length);
+    if (history.length === 0) return;
+    setMessages((current) => {
+      const introMsg = current.find((m) => m.id === "intro");
+      const historyMsgs = history.map((m, i) => ({
+        id: `history-${i}`,
+        role: m.role,
+        content: m.content,
+      }));
+      return introMsg ? [introMsg, ...historyMsgs] : historyMsgs;
+    });
+  }, [history, historyLoaded]);
+
+  // Show: last N messages from when the page opened + every new live turn.
+  const hiddenHistoryCount = Math.max(0, openedHistoryCount - HISTORY_PREVIEW_COUNT);
+  const visibleMessages =
+    !historyExpanded && hiddenHistoryCount > 0
+      ? messages.filter((m) => {
+          if (!m.id.startsWith("history-")) return true;
+          const index = Number(m.id.slice("history-".length));
+          return index >= hiddenHistoryCount;
+        })
+      : messages;
+
+  async function handleClearHistory() {
+    await clearHistory();
+    historyBootstrapped.current = true;
+    setOpenedHistoryCount(0);
+    setHistoryExpanded(false);
+    setMessages([{ id: "intro", role: "assistant", content: intro }]);
+  }
 
   useEffect(() => {
     if (!token) {
@@ -78,45 +124,41 @@ export function MarketAgentConsole({
 
   async function runCommand(command: string) {
     const text = command.trim();
-    if (!text || !token) return;
+    if (!text || !token || !historyLoaded) return;
     setBusy(true);
     setError(null);
+    setStatusHint("Working…");
+    const agentMsgId = `agent-${Date.now()}`;
     setMessages((current) => [
       ...current,
       { id: `user-${Date.now()}`, role: "user", content: text },
+      { id: agentMsgId, role: "assistant", content: "" },
     ]);
     try {
-      const res = await fetch(`/api/agents/${slug}/chat`, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          Authorization: `Bearer ${token}`,
+      const data = await sendAomiAgentChat({
+        chatUrl: `/api/agents/${slug}/chat`,
+        agentId,
+        token,
+        message: text,
+        sessionId,
+        onStatus: setStatusHint,
+        onPartialReply: (reply) => {
+          setMessages((current) =>
+            current.map((m) => (m.id === agentMsgId ? { ...m, content: reply } : m))
+          );
         },
-        body: JSON.stringify({ message: text, session_id: sessionId }),
       });
-      const data = (await res.json()) as {
-        reply?: string;
-        session_id?: string;
-        actions?: { tool: string; args: Record<string, unknown>; result: string }[];
-        detail?: string;
-        error?: string;
-      };
-      if (!res.ok) {
-        throw new Error(data.detail || data.error || "Request failed");
-      }
       if (data.session_id) setSessionId(data.session_id);
       const mapped = mapApiActions(data.actions ?? []);
       setActions((current) => [...current, ...mapped]);
       const errors = mapped.map((item) => item.error).filter((item): item is string => Boolean(item));
-      setMessages((current) => [
-        ...current,
-        {
-          id: `agent-${Date.now()}`,
-          role: "assistant",
-          content: data.reply || "No reply.",
-          errors,
-        },
-      ]);
+      setMessages((current) =>
+        current.map((m) =>
+          m.id === agentMsgId
+            ? { ...m, content: data.reply || m.content || "No reply.", errors }
+            : m
+        )
+      );
       const pending = findLatestConfirmationRequired(data.actions ?? []);
       if (pending) {
         setConfirmMessage(pending.message);
@@ -125,8 +167,16 @@ export function MarketAgentConsole({
     } catch (err) {
       const message = err instanceof Error ? err.message : "Request failed";
       setError(message);
+      setMessages((current) =>
+        current.map((m) =>
+          m.id === agentMsgId && !m.content
+            ? { ...m, content: "No reply yet. Reload if Aomi already answered." }
+            : m
+        )
+      );
     } finally {
       setBusy(false);
+      setStatusHint(null);
       setInput("");
     }
   }
@@ -157,8 +207,29 @@ export function MarketAgentConsole({
 
       <div className="grid gap-6 lg:grid-cols-3">
         <Panel title={`Command ${title}`} className="lg:col-span-2">
+          {hiddenHistoryCount > 0 && !historyExpanded && (
+            <div className="mb-3 flex items-center justify-between gap-2 border border-grid/60 bg-surface/20 px-3 py-2 font-mono text-[10px] uppercase tracking-[0.12em] text-muted-foreground">
+              <span>{hiddenHistoryCount} earlier message{hiddenHistoryCount === 1 ? "" : "s"} hidden</span>
+              <div className="flex gap-2">
+                <button
+                  type="button"
+                  onClick={() => setHistoryExpanded(true)}
+                  className="border border-grid px-2 py-1 hover:border-signal hover:text-foreground"
+                >
+                  Show earlier
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void handleClearHistory()}
+                  className="border border-warn/40 px-2 py-1 text-warn hover:border-warn"
+                >
+                  Clear previous messages
+                </button>
+              </div>
+            </div>
+          )}
           <div className="flex max-h-[420px] flex-col gap-4 overflow-y-auto pr-1">
-            {messages.map((msg) => (
+            {visibleMessages.map((msg) => (
               <div
                 key={msg.id}
                 className={`rounded border px-4 py-3 text-sm leading-relaxed ${
@@ -172,7 +243,9 @@ export function MarketAgentConsole({
                 <div className="mb-1.5 font-mono text-[10px] uppercase tracking-[0.18em] text-signal">
                   {msg.role === "user" ? "You" : "Agent"}
                 </div>
-                <p className="whitespace-pre-wrap">{msg.content}</p>
+                <p className="whitespace-pre-wrap">
+                  {msg.content || (busy && msg.role === "assistant" ? statusHint || "Working…" : "")}
+                </p>
                 {msg.errors && msg.errors.length > 0 && (
                   <div className="mt-3 space-y-1 border-t border-warn/30 pt-3">
                     <div className="font-mono text-[10px] uppercase tracking-[0.16em] text-warn">Error</div>
@@ -186,7 +259,9 @@ export function MarketAgentConsole({
               </div>
             ))}
             {busy && (
-              <div className="animate-pulse font-mono text-xs text-muted-foreground">Working…</div>
+              <div className="animate-pulse font-mono text-xs text-muted-foreground">
+                {statusHint || "Working…"}
+              </div>
             )}
             <div ref={chatEndRef} />
           </div>
@@ -195,13 +270,13 @@ export function MarketAgentConsole({
               <input
                 value={input}
                 onChange={(event) => setInput(event.target.value)}
-                disabled={busy || !token}
+                disabled={busy || !token || !historyLoaded}
                 placeholder={token ? "Ask for a swap" : "Sign in with wallet to chat"}
                 className="flex-1 border border-grid bg-background px-4 py-3 font-mono text-sm text-foreground outline-none transition placeholder:text-muted-foreground focus:border-signal disabled:opacity-50"
               />
               <button
                 type="submit"
-                disabled={busy || !input.trim() || !token}
+                disabled={busy || !input.trim() || !token || !historyLoaded}
                 className="bg-signal px-5 py-3 font-mono text-xs font-semibold uppercase tracking-[0.14em] text-primary-foreground transition hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-40"
               >
                 Send
@@ -213,7 +288,7 @@ export function MarketAgentConsole({
               <button
                 key={prompt}
                 type="button"
-                disabled={busy || !token}
+                disabled={busy || !token || !historyLoaded}
                 onClick={() => void runCommand(prompt)}
                 className="border border-grid px-2.5 py-1.5 font-mono text-[10px] uppercase tracking-[0.12em] text-muted-foreground transition hover:border-signal hover:text-foreground disabled:opacity-40"
               >

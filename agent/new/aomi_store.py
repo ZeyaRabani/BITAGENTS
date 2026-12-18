@@ -339,3 +339,31 @@ def mark_ready(
         aomi_wallet_name=aomi_wallet_name,
         now=now,
     )
+
+
+def get_binding_thread_id(owner_wallet: str, agent_id: str) -> Optional[str]:
+    """Aomi conversation id sticky to this (user, agent) spend wallet."""
+    row = get_binding(owner_wallet, agent_id)
+    if not row:
+        return None
+    tid = row.get("aomi_thread_id")
+    return str(tid).strip() if tid else None
+
+
+def set_binding_thread_id(owner_wallet: str, agent_id: str, thread_id: Optional[str]) -> None:
+    ensure_aomi_schema()
+    with get_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                UPDATE aomi_agent_bindings
+                SET aomi_thread_id = %s, updated_at = NOW()
+                WHERE owner_wallet = %s AND agent_id = %s
+                """,
+                (thread_id.strip() if thread_id else None, owner_wallet, agent_id),
+            )
+        conn.commit()
+
+
+def clear_binding_thread_id(owner_wallet: str, agent_id: str) -> None:
+    set_binding_thread_id(owner_wallet, agent_id, None)

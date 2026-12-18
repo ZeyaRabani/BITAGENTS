@@ -179,7 +179,7 @@ def start_device_login(app_wallet: str) -> dict[str, Any]:
         "created_at": time.time(),
     }
     with _lock:
-        disk = _load_pending_disk()
+        disk = load_pending_logins()
         _PENDING.clear()
         for key, existing in disk.items():
             if str(existing.get("app_wallet") or "") != app_wallet:

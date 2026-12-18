@@ -4,6 +4,14 @@ Marketplace agents (DCA, Hedge Fund, Sniper) use **developer-custody Aomi agent 
 
 ## Render
 
+**Start command** (root dir `agent/new`):
+
+```text
+uvicorn agents_api:app --host 0.0.0.0 --port $PORT
+```
+
+Do **not** use `dca_api` (module removed). Docker/`render.yaml` already use `agents_api`.
+
 Yes - Aomi works on Render when `DATABASE_URL` is set.
 
 OAuth grants and wallet bindings live in Postgres tables:
@@ -26,4 +34,13 @@ Re-Link only if Aomi revokes the refresh session or the owner removes the app un
 
 ## Instant / Bypass
 
-New wallets often start in `ask_aomi`. Owner sets Instant under Aomi Settings → Connections if unattended signing is required.
+On create we try `PUT /v1/account/connections/portal/wallets` with `lane: instant`.
+Device-OAuth **agent** grants often return `401 invalid_token` on that account
+endpoint - that is expected. Fix once as developer:
+
+1. Open `AOMI_PORTAL_URL` (signed in with Privy).
+2. Settings → Connections (or Account → Agent wallets).
+3. Set **Instant / Bypass** on the new `0aomi:{agent}:{suffix}` wallet.
+
+After that, unattended signing works without re-Link. Re-Link with a Privy
+portal session only if you need Instant to succeed via API.

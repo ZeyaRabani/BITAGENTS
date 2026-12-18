@@ -35,12 +35,23 @@ def aomi_request(
     if idempotency_key:
         headers["Idempotency-Key"] = idempotency_key[:160]
     try:
+        # Keep non-wait GETs snappy so chat POST is never stuck behind poll.
+        if method.upper() == "GET":
+            wait_ms = 0
+            if "wait=" in url:
+                try:
+                    wait_ms = int(url.split("wait=", 1)[1].split("&", 1)[0])
+                except ValueError:
+                    wait_ms = 8000
+            timeout = 15 if wait_ms <= 0 else min(90, max(20, wait_ms // 1000 + 12))
+        else:
+            timeout = 45
         res = requests.request(
             method,
             url,
             headers=headers,
             json=body if method.upper() != "GET" else None,
-            timeout=60,
+            timeout=timeout,
         )
     except requests.RequestException as exc:
         return {"error": f"Aomi request failed: {exc}"}
@@ -183,7 +194,16 @@ def parse_agent_wallet_rows(info: dict[str, Any]) -> list[dict[str, Any]]:
 
 def try_create_agent_wallet(token: str, name: str) -> dict[str, Any]:
     wallet_id = str(uuid.uuid5(uuid.NAMESPACE_URL, f"0aomi-wallet:{name.lower()}"))
+    # Prefer Instant at create time when the host accepts it; provision_named
+    # still PUT lane=instant afterward as the reliable fallback.
     bodies: list[dict[str, Any]] = [
+        {
+            "id": wallet_id,
+            "name": name,
+            "families": ["svm"],
+            "connections": [{"key": "portal", "ask_mode": "instant"}],
+        },
+        {"id": wallet_id, "name": name, "families": ["svm"], "ask_mode": "instant"},
         {"id": wallet_id, "name": name, "families": ["svm"]},
         {"name": name, "families": ["svm"]},
         {"name": name},
@@ -229,26 +249,53 @@ def try_create_agent_wallet(token: str, name: str) -> dict[str, Any]:
     return last
 
 
-def set_agent_wallets_instant(token: str, agent_wallet_ids: list[str]) -> dict[str, Any]:
+def set_agent_wallets_instant(
+    token: str,
+    agent_wallet_ids: list[str],
+    *,
+    alt_tokens: Optional[list[str]] = None,
+) -> dict[str, Any]:
+    """Set portal ask lane to Instant/Bypass.
+
+    Device-OAuth *agent* grants often 401 on this account endpoint. Try the
+    primary token, then any alternate account/pipeline bearers.
+    """
     ids = [wid for wid in dict.fromkeys(agent_wallet_ids) if wid]
     if not ids:
         return {"ok": True, "updated": [], "skipped": True}
     body = {"wallets": [{"id": wid, "lane": "instant"} for wid in ids]}
-    updated = aomi_request(
-        "PUT",
-        "/v1/account/connections/portal/wallets",
-        token=token,
-        body=body,
-        idempotency_key=uuid.uuid4().hex,
-    )
-    if updated.get("error"):
-        return {
+    tokens: list[str] = []
+    for tok in [token, *(alt_tokens or [])]:
+        t = (tok or "").strip()
+        if t and t not in tokens:
+            tokens.append(t)
+    last: dict[str, Any] = {"error": "no token"}
+    for tok in tokens:
+        updated = aomi_request(
+            "PUT",
+            "/v1/account/connections/portal/wallets",
+            token=tok,
+            body=body,
+            idempotency_key=uuid.uuid4().hex,
+        )
+        if not updated.get("error"):
+            return {"ok": True, "updated": ids, "response": updated}
+        last = {
             "error": updated.get("error"),
             "detail": updated.get("detail"),
             "status_code": updated.get("status_code"),
             "requested_ids": ids,
+            "hint": (
+                "Device OAuth often cannot set Instant via API (401 invalid_token). "
+                f"On {AOMI_API_URL}: Settings → Connections → set Instant/Bypass on the "
+                "new agent wallet. Re-Link with Privy portal session if you need API Instant."
+            ),
         }
-    return {"ok": True, "updated": ids, "response": updated}
+        # Retry other tokens only on auth failures.
+        status = int(updated.get("status_code") or 0)
+        if status not in (401, 403):
+            break
+    return last
 
 
 def provision_named_agent_wallet(token: str, name: str) -> dict[str, Any]:

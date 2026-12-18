@@ -35,14 +35,14 @@ from pydantic import BaseModel, Field
 from aomi_pipeline import aomi_configured
 from circle_dca_wallets import circle_dca_enabled
 from db import (
-    append_chat_messages,
     assert_chat_session_access,
     db_configured,
     delete_chat_session,
+    delete_chat_sessions_for_agent,
     get_custom_instructions,
     get_platform_metrics,
     init_db,
-    load_chat_history,
+    resolve_sticky_chat_session,
     save_custom_instructions,
 )
 from dca_agent import (
@@ -195,6 +195,10 @@ class ChatResponse(BaseModel):
     reply: str
     session_id: str
     actions: list[dict[str, Any]]
+    pending: bool = False
+    aomi_session_id: Optional[str] = None
+    status_hint: Optional[str] = None
+    poll_cursor: Optional[str] = None
 
 
 class DepositVerifyRequest(BaseModel):
@@ -339,9 +343,10 @@ def health() -> dict[str, Any]:
             "fib-ohlc": {
                 "chat": "/fib-ohlc/chat",
                 "paper": "/fib-ohlc/paper",
+                "live": "/fib-ohlc/live",
                 "backtest": "/fib-ohlc/backtest",
-                "mode": "paper",
-                "execution": "yahoo daily OHLC fib 61.8% · 1:3 R:R paper",
+                "mode": "paper+aomi-live-allowlist",
+                "execution": "yahoo daily OHLC fib 61.8% · 1:3 R:R · paper default · Aomi live for allowlisted wallets",
             },
         },
         "aomi_configured": aomi_configured(),
@@ -550,6 +555,33 @@ def platform_metrics(
     return get_platform_metrics(refresh=refresh)
 
 
+def _chat_response(
+    *,
+    session_id: str,
+    result: dict[str, Any],
+) -> ChatResponse:
+    reply = str(result.get("reply") or "")
+    actions = result.get("actions") or []
+    aomi_sid = result.get("aomi_session_id")
+    pending = bool(result.get("pending")) or (
+        not reply and result.get("status") in (None, "pending", "processing")
+    )
+    cursor = result.get("poll_cursor") or result.get("cursor")
+    return ChatResponse(
+        reply=reply,
+        session_id=session_id,
+        actions=actions,
+        pending=pending and not reply,
+        aomi_session_id=str(aomi_sid) if aomi_sid else None,
+        status_hint=(
+            "Working… finding answer on Aomi"
+            if pending and not reply
+            else None
+        ),
+        poll_cursor=str(cursor) if cursor else None,
+    )
+
+
 @app.post("/chat", response_model=ChatResponse)
 def dca_chat(
     body: ChatRequest,
@@ -557,36 +589,160 @@ def dca_chat(
 ) -> ChatResponse:
     from aomi_agent_chat import run_aomi_marketplace_chat
 
-    session_id = body.session_id or str(uuid.uuid4())
-    access_error = assert_chat_session_access(session_id, auth_wallet)
-    if access_error:
-        raise HTTPException(status_code=403, detail=access_error)
+    # Sticky Aomi thread per (wallet, agent). Message history lives on Aomi only.
+    session_id, prior_aomi_sid = resolve_sticky_chat_session(
+        auth_wallet, "dca", body.session_id
+    )
     user_message = body.message.strip()
     try:
         result = run_aomi_marketplace_chat(
             user_wallet=auth_wallet,
             message=user_message,
             agent_id="dca",
-            session_id=session_id,
+            aomi_session_id=prior_aomi_sid,
         )
     except Exception as exc:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
-    reply = str(result.get("reply") or "")
-    actions = result.get("actions") or []
-    sid = str(result.get("session_id") or session_id)
-    append_chat_messages(sid, user_message, reply, actions, user_wallet=auth_wallet)
-    return ChatResponse(reply=reply, session_id=sid, actions=actions)
+    return _chat_response(session_id=session_id, result=result)
 
 
 @app.delete("/chat/{session_id}")
 def clear_dca_session(
     session_id: str,
     auth_wallet: str = Depends(require_wallet_session),
+    agent_id: Optional[str] = Query(default=None, max_length=64),
 ) -> dict[str, bool]:
     access_error = assert_chat_session_access(session_id, auth_wallet)
     if access_error:
         raise HTTPException(status_code=403, detail=access_error)
+    if agent_id:
+        try:
+            from aomi_store import clear_binding_thread_id
+            from aomi_wallets import normalize_agent_id
+
+            normalized = normalize_agent_id(agent_id)
+            delete_chat_sessions_for_agent(auth_wallet, normalized)
+            clear_binding_thread_id(auth_wallet, normalized)
+            return {"ok": True}
+        except Exception:
+            pass
     return {"ok": delete_chat_session(session_id)}
+
+
+@app.get("/chat/history")
+def chat_history(
+    agent_id: str = Query(..., min_length=1, max_length=64),
+    auth_wallet: str = Depends(require_wallet_session),
+) -> dict[str, Any]:
+    """Load chat history from the sticky Aomi session (not our Postgres messages)."""
+    from aomi_client_api import resolve_agent_bearer
+    from aomi_config import DEVELOPER_WALLET
+    from aomi_store import get_binding_thread_id
+    from aomi_transfer import fetch_aomi_chat_messages
+    from aomi_wallets import normalize_agent_id
+
+    normalized = normalize_agent_id(agent_id)
+    session_id, aomi_sid = resolve_sticky_chat_session(auth_wallet, normalized, None)
+    thread = aomi_sid or get_binding_thread_id(auth_wallet, normalized)
+    if not thread:
+        return {
+            "session_id": session_id,
+            "aomi_session_id": None,
+            "messages": [],
+            "source": "aomi",
+        }
+    if not DEVELOPER_WALLET:
+        return {
+            "session_id": session_id,
+            "aomi_session_id": thread,
+            "messages": [],
+            "error": "DEVELOPER_WALLET is not set",
+            "source": "aomi",
+        }
+    token = resolve_agent_bearer(DEVELOPER_WALLET)
+    if not token:
+        return {
+            "session_id": session_id,
+            "aomi_session_id": thread,
+            "messages": [],
+            "error": "Developer Aomi OAuth missing",
+            "source": "aomi",
+        }
+    loaded = fetch_aomi_chat_messages(token, thread)
+    return {
+        "session_id": session_id,
+        "aomi_session_id": loaded.get("aomi_session_id") or thread,
+        "messages": loaded.get("messages") or [],
+        "error": loaded.get("error"),
+        "source": "aomi",
+    }
+
+
+@app.get("/chat/poll")
+def chat_poll(
+    agent_id: str = Query(..., min_length=1, max_length=64),
+    auth_wallet: str = Depends(require_wallet_session),
+    after_user: str = Query("", max_length=4000),
+    cursor: str = Query("", max_length=2000),
+) -> dict[str, Any]:
+    """Non-blocking check for the finished assistant reply after ``after_user``.
+
+    Pass the ``poll_cursor`` from the chat POST when available so we only fetch
+    new Aomi events (keeps the worker free for the next message POST).
+    """
+    from aomi_client_api import resolve_agent_bearer
+    from aomi_config import DEVELOPER_WALLET
+    from aomi_store import get_binding, get_binding_thread_id
+    from aomi_transfer import poll_aomi_session_reply
+    from aomi_wallets import normalize_agent_id
+
+    normalized = normalize_agent_id(agent_id)
+    thread = get_binding_thread_id(auth_wallet, normalized)
+    if not thread:
+        return {
+            "pending": True,
+            "reply": "",
+            "status": "pending",
+            "status_hint": "Starting Aomi session…",
+        }
+    if not (after_user or "").strip():
+        return {
+            "pending": True,
+            "reply": "",
+            "status": "pending",
+            "status_hint": "Working… finding answer on Aomi",
+            "error": "after_user is required",
+        }
+    if not DEVELOPER_WALLET:
+        raise HTTPException(status_code=500, detail="DEVELOPER_WALLET is not set")
+    token = resolve_agent_bearer(DEVELOPER_WALLET)
+    if not token:
+        raise HTTPException(status_code=401, detail="Developer Aomi OAuth missing")
+    wallet_ref = None
+    try:
+        binding = get_binding(auth_wallet, normalized) or {}
+        wallet_ref = binding.get("aomi_wallet_ref") or binding.get("aomi_wallet_id")
+    except Exception:
+        wallet_ref = None
+    polled = poll_aomi_session_reply(
+        token,
+        thread,
+        wait_ms=0,
+        after_user=after_user.strip(),
+        cursor=(cursor or "").strip() or None,
+        preferred_wallet_ref=str(wallet_ref) if wallet_ref else None,
+    )
+    reply = str(polled.get("reply") or "")
+    pending = bool(polled.get("pending")) or not reply
+    poll_cursor = polled.get("poll_cursor") or polled.get("cursor")
+    return {
+        "pending": pending,
+        "reply": reply,
+        "status": polled.get("status") or ("pending" if pending else "answered"),
+        "aomi_session_id": polled.get("aomi_session_id") or thread,
+        "poll_cursor": poll_cursor,
+        "status_hint": "Working… finding answer on Aomi" if pending else None,
+    }
 
 
 def _market_chat(slug: str, body: ChatRequest, auth_wallet: str) -> ChatResponse:
@@ -594,26 +750,21 @@ def _market_chat(slug: str, body: ChatRequest, auth_wallet: str) -> ChatResponse
 
     if slug not in AGENTS:
         raise HTTPException(status_code=404, detail="Unknown agent.")
-    session_id = body.session_id or str(uuid.uuid4())
-    access_error = assert_chat_session_access(session_id, auth_wallet)
-    if access_error:
-        raise HTTPException(status_code=403, detail=access_error)
-    user_message = body.message.strip()
     agent_id = "hedge_fund" if slug == "hedge-fund" else slug.replace("-", "_")
+    session_id, prior_aomi_sid = resolve_sticky_chat_session(
+        auth_wallet, agent_id, body.session_id
+    )
+    user_message = body.message.strip()
     try:
         result = run_aomi_marketplace_chat(
             user_wallet=auth_wallet,
             message=user_message,
             agent_id=agent_id,
-            session_id=session_id,
+            aomi_session_id=prior_aomi_sid,
         )
     except Exception as exc:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
-    reply = str(result.get("reply") or "")
-    actions = result.get("actions") or []
-    sid = str(result.get("session_id") or session_id)
-    append_chat_messages(sid, user_message, reply, actions, user_wallet=auth_wallet)
-    return ChatResponse(reply=reply, session_id=sid, actions=actions)
+    return _chat_response(session_id=session_id, result=result)
 
 
 @app.get("/hedge-fund/health")
@@ -660,13 +811,35 @@ class FibBody(BaseModel):
 
 @app.get("/fib-ohlc/health")
 def fib_ohlc_health() -> dict[str, Any]:
+    from aomi_config import FIB_LIVE_WALLETS
+
     return {
         "status": "ok",
         "agent": "fib-ohlc",
-        "mode": "paper+backtest",
+        "mode": "aomi-live" if not FIB_LIVE_WALLETS else "paper+aomi-live-allowlist",
         "default_asset": "BTC",
         "risk_reward": "1:3",
         "fib_entry": 0.618,
+        "live_wallets": sorted(FIB_LIVE_WALLETS) or None,
+        "execution": "aomi",
+    }
+
+
+@app.get("/fib-ohlc/mode")
+def fib_ohlc_mode(auth_wallet: str = Depends(require_wallet_session)) -> dict[str, Any]:
+    from fib_ohlc_strategy import live_enabled_for
+
+    live = live_enabled_for(auth_wallet)
+    return {
+        "wallet": auth_wallet,
+        "live": live,
+        "mode": "live" if live else "paper",
+        "execution": "aomi" if live else "paper",
+        "note": (
+            "Live Fib trades route through Aomi agent chat + your bound spend wallet."
+            if live
+            else "Paper simulation only for this wallet."
+        ),
     }
 
 
@@ -703,6 +876,29 @@ def fib_ohlc_paper(
     return result
 
 
+@app.post("/fib-ohlc/live")
+def fib_ohlc_live(
+    body: FibBody,
+    auth_wallet: str = Depends(require_wallet_session),
+) -> dict[str, Any]:
+    from fib_ohlc_strategy import live_enabled_for, run_live
+
+    if not live_enabled_for(auth_wallet):
+        raise HTTPException(
+            status_code=403,
+            detail="Live Fib trading is not enabled for this wallet. Use paper mode.",
+        )
+    result = run_live(
+        wallet=auth_wallet,
+        asset=body.asset,
+        notional_usd=body.notional_usd,
+        lookback_days=body.lookback_days,
+    )
+    if result.get("error") and not result.get("reply"):
+        raise HTTPException(status_code=400, detail=result["error"])
+    return result
+
+
 @app.post("/fib-ohlc/backtest")
 def fib_ohlc_backtest(
     body: FibBody,
@@ -735,17 +931,27 @@ def fib_ohlc_chat(
 ) -> ChatResponse:
     from fib_ohlc_strategy import run_chat
 
-    session_id = body.session_id or str(uuid.uuid4())
-    access_error = assert_chat_session_access(session_id, auth_wallet)
-    if access_error:
-        raise HTTPException(status_code=403, detail=access_error)
+    session_id, prior_aomi_sid = resolve_sticky_chat_session(
+        auth_wallet, "fib_ohlc", body.session_id
+    )
     user_message = body.message.strip()
     try:
-        reply, actions = run_chat(auth_wallet, user_message)
+        reply, actions, new_aomi_sid = run_chat(
+            auth_wallet,
+            user_message,
+            aomi_session_id=prior_aomi_sid,
+        )
     except Exception as exc:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
-    append_chat_messages(session_id, user_message, reply, actions, user_wallet=auth_wallet)
-    return ChatResponse(reply=reply, session_id=session_id, actions=actions)
+    return _chat_response(
+        session_id=session_id,
+        result={
+            "reply": reply,
+            "actions": actions,
+            "aomi_session_id": new_aomi_sid,
+            "pending": not bool(reply),
+        },
+    )
 
 
 @app.get("/v1/custom-instructions/{agent_type}")

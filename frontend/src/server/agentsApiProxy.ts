@@ -103,6 +103,11 @@ export async function proxyDcaAuthMe(authToken: string): Promise<Response> {
   return proxyAgentsAuthMe(authToken);
 }
 
+// Soft-timeout: if the agents API has not returned yet, the Next route
+// responds pending and the UI polls. The Python handler usually keeps running
+// and the message is already on Aomi. Keep this short so the UI can poll soon.
+const AOMI_CHAT_TIMEOUT_MS = 25_000;
+
 export async function proxyDcaChat(
   body: { message: string; session_id?: string },
   authToken: string
@@ -111,6 +116,27 @@ export async function proxyDcaChat(
     method: "POST",
     headers: buildHeaders(authToken, { "Content-Type": "application/json" }),
     body: JSON.stringify(body),
+    signal: AbortSignal.timeout(AOMI_CHAT_TIMEOUT_MS),
+  });
+}
+
+export async function proxyChatHistory(agentId: string, authToken: string): Promise<Response> {
+  const params = new URLSearchParams({ agent_id: agentId });
+  return fetch(`${getAgentsBaseUrl()}/chat/history?${params}`, {
+    cache: "no-store",
+    headers: buildHeaders(authToken),
+  });
+}
+
+export async function proxyDeleteChatSession(
+  sessionId: string,
+  authToken: string,
+  agentId?: string | null
+): Promise<Response> {
+  const qs = agentId ? `?agent_id=${encodeURIComponent(agentId)}` : "";
+  return fetch(`${getAgentsBaseUrl()}/chat/${encodeURIComponent(sessionId)}${qs}`, {
+    method: "DELETE",
+    headers: buildHeaders(authToken),
   });
 }
 
@@ -367,6 +393,7 @@ export async function proxyMarketAgentChat(
     method: "POST",
     headers: buildHeaders(authToken, { "Content-Type": "application/json" }),
     body: JSON.stringify(body),
+    signal: AbortSignal.timeout(AOMI_CHAT_TIMEOUT_MS),
   });
 }
 

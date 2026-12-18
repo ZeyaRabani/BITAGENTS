@@ -123,7 +123,9 @@ def _claim_row(
 def sync_provision() -> dict[str, Any]:
     pending = list_pending()
     if not pending:
-        return {"ok": True, "assigned": [], "pending": 0, "unbound": len(unbound_agent_wallets())}
+        # Do not call Aomi wallet list here - that was adding seconds to every
+        # chat turn even when nothing was pending.
+        return {"ok": True, "assigned": [], "pending": 0, "unbound": 0}
     listed = list_developer_agent_wallets()
     if listed.get("error"):
         return {
@@ -147,14 +149,25 @@ def sync_provision() -> dict[str, Any]:
             if str(row.get("name") or "").lower() == want:
                 chosen = remaining.pop(i)
                 break
-        if not chosen and remaining:
-            chosen = remaining.pop(0)
+        # Never claim a random unbound wallet - that would leak another
+        # user's spend address. Only bind exact name match or create new.
         if not chosen and token:
             provisioned = provision_named_agent_wallet(
                 str(token), wallet_name_for_binding(agent_id, owner)
             )
             if not provisioned.get("error") and isinstance(provisioned.get("wallet"), dict):
                 chosen = provisioned["wallet"]
+                if chosen.get("aomi_wallet_id"):
+                    from aomi_oauth import account_token, pipeline_token
+
+                    set_agent_wallets_instant(
+                        str(token),
+                        [str(chosen["aomi_wallet_id"])],
+                        alt_tokens=[
+                            account_token(DEVELOPER_WALLET) or "",
+                            pipeline_token(DEVELOPER_WALLET) or "",
+                        ],
+                    )
         if not chosen:
             continue
         assigned.append(
@@ -174,8 +187,19 @@ def ensure_binding(owner_wallet: str, agent_id: str) -> dict[str, Any]:
         return {"error": "DEVELOPER_WALLET is not set in agent/new/.env"}
 
     agent_id = normalize_agent_id(agent_id)
-    sync = sync_provision()
+    existing = get_binding(owner_wallet, agent_id)
+    if existing and existing.get("status") == STATUS_READY and existing.get("aomi_wallet_address"):
+        # Fast path for chat: never hit Aomi account/wallet APIs when the
+        # binding is already ready (sync_provision + list wallets was timing out
+        # the Next.js proxy before POST /v1/agent/chat ran).
+        return {
+            "ok": True,
+            "created": False,
+            "status": STATUS_READY,
+            "binding": existing,
+        }
 
+    sync = sync_provision()
     existing = get_binding(owner_wallet, agent_id)
     if existing and existing.get("status") == STATUS_READY and existing.get("aomi_wallet_address"):
         return {
@@ -200,38 +224,74 @@ def ensure_binding(owner_wallet: str, agent_id: str) -> dict[str, Any]:
     now = int(time.time())
     free = unbound_agent_wallets(rows)
     want_name = wallet_name_for_binding(agent_id, owner_wallet)
+    # Only reclaim this user's exact named wallet - never another unbound address.
     chosen = next(
         (r for r in free if str(r.get("name") or "").lower() == want_name.lower()),
         None,
     )
 
     provision: Optional[dict[str, Any]] = None
-    instant_result: Optional[dict[str, Any]] = None
+    instant_result = None
     if not chosen and token:
         provision = provision_named_agent_wallet(token, want_name)
         if not provision.get("error") and isinstance(provision.get("wallet"), dict):
             chosen = provision["wallet"]
             instant_result = provision.get("instant")
-        else:
-            chosen = free[0] if free else None
 
     if chosen and token:
         wid = str(chosen.get("aomi_wallet_id") or "")
         mode = str(chosen.get("ask_mode") or "").lower()
         if wid and mode not in ("instant", "bypass", "auto"):
-            instant_result = set_agent_wallets_instant(token, [wid])
+            from aomi_oauth import account_token, pipeline_token
+
+            instant_result = set_agent_wallets_instant(
+                token,
+                [wid],
+                alt_tokens=[
+                    account_token(DEVELOPER_WALLET) or "",
+                    pipeline_token(DEVELOPER_WALLET) or "",
+                ],
+            )
+            if instant_result.get("error"):
+                # Device OAuth agent grants often cannot PUT portal connections.
+                # Wallet is still usable; set Instant once on the Aomi portal.
+                print(
+                    f"  ⚠️  set instant mode failed for wallet {chosen.get('address')} "
+                    f"({want_name}): {instant_result.get('error')} "
+                    f"{instant_result.get('detail')}. "
+                    f"{instant_result.get('hint') or 'Set Instant/Bypass manually on the Aomi portal.'}"
+                )
+            else:
+                chosen = {**chosen, "ask_mode": "instant"}
 
     if chosen:
         taken = get_binding_by_address(str(chosen.get("address") or ""))
         if taken and not (
             taken.get("owner_wallet") == owner_wallet and taken.get("agent_id") == agent_id
         ):
+            # Address already bound to someone else - create a fresh named wallet.
             chosen = None
             if token:
                 provision = provision_named_agent_wallet(token, want_name)
                 if not provision.get("error") and isinstance(provision.get("wallet"), dict):
                     chosen = provision["wallet"]
                     instant_result = provision.get("instant")
+                    wid = str(chosen.get("aomi_wallet_id") or "")
+                    if wid and str(chosen.get("ask_mode") or "").lower() not in (
+                        "instant",
+                        "bypass",
+                        "auto",
+                    ):
+                        from aomi_oauth import account_token, pipeline_token
+
+                        instant_result = set_agent_wallets_instant(
+                            token,
+                            [wid],
+                            alt_tokens=[
+                                account_token(DEVELOPER_WALLET) or "",
+                                pipeline_token(DEVELOPER_WALLET) or "",
+                            ],
+                        )
 
     if chosen and chosen.get("address"):
         binding = _claim_row(
@@ -245,7 +305,7 @@ def ensure_binding(owner_wallet: str, agent_id: str) -> dict[str, Any]:
             "created": True,
             "status": STATUS_READY,
             "binding": binding,
-            "ask_mode": chosen.get("ask_mode"),
+            "ask_mode": chosen.get("ask_mode") or "instant",
             "provision": provision,
             "instant": instant_result,
             "sync": sync,

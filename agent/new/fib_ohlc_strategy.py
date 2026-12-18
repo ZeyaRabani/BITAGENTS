@@ -1,4 +1,4 @@
-"""Fibonacci daily OHLC paper trading + backtest.
+"""Fibonacci daily OHLC paper trading + optional Aomi live for allowlisted wallets.
 
 Rules:
 - Use the prior day's open/high/low/close.
@@ -7,14 +7,19 @@ Rules:
 - Stop at the day extreme (low for longs, high for shorts).
 - Take profit at 3R so one win covers three equal losses (risk:reward = 1:3).
 - Default asset: BTC.
+- Live execution: Aomi agent chat + the wallet's bound Aomi agent wallet (same
+  developer-custody model as DCA/Hedge Fund/Sniper). Paper mode stays available
+  for anyone who explicitly asks to simulate instead.
 """
 
 from __future__ import annotations
 
+import json
 import threading
 from datetime import datetime, timezone
 from typing import Any, Optional
 
+from aomi_config import is_fib_live_wallet
 from yahoo_market_data import fetch_yahoo_daily_ohlc, resolve_yahoo_asset
 
 FIB_ENTRY = 0.618
@@ -22,9 +27,21 @@ REWARD_R = 3.0  # 1 win covers 3 losses
 DEFAULT_ASSET = "BTC"
 DEFAULT_LOOKBACK = 120
 DEFAULT_NOTIONAL = 1000.0
+FIB_AGENT_ID = "fib_ohlc"
 
 _LOCK = threading.Lock()
 _PAPER: dict[str, dict[str, Any]] = {}
+
+
+def live_enabled_for(wallet: str) -> bool:
+    return is_fib_live_wallet(wallet)
+
+
+def _action_result(payload: Any) -> str:
+    try:
+        return json.dumps(payload, default=str)[:4000]
+    except Exception:
+        return str(payload)[:4000]
 
 
 def _resolve(asset: Optional[str]) -> dict[str, Any]:
@@ -417,7 +434,8 @@ def _parse_number(text: str, *patterns: str) -> Optional[float]:
     return None
 
 
-def _fmt_setup(setup: dict[str, Any], symbol: str) -> str:
+def _fmt_setup(setup: dict[str, Any], symbol: str, *, live: bool = False) -> str:
+    mode = "Live Aomi path available for your wallet." if live else "Paper mode only."
     return (
         f"**{symbol}** {setup['side'].upper()} setup ({setup['bias']})\n"
         f"• Entry: `{setup['entry']}`\n"
@@ -425,7 +443,7 @@ def _fmt_setup(setup: dict[str, Any], symbol: str) -> str:
         f"• Take profit: `{setup['take_profit']}` ({setup['risk_reward']})\n"
         f"• Risk: `{setup['risk']}`\n\n"
         f"{setup['reason']}\n\n"
-        "Paper mode only. Not financial advice."
+        f"{mode} Not financial advice."
     )
 
 
@@ -436,20 +454,129 @@ def _fmt_ohlc(day: dict[str, Any], label: str) -> str:
     )
 
 
-def run_chat(wallet: str, message: str) -> tuple[str, list[dict[str, Any]]]:
-    """Deterministic paper chat for Fib OHLC. No live trading."""
+def _live_trade_prompt(
+    *,
+    symbol: str,
+    setup: dict[str, Any],
+    notional_usd: float,
+    prior: dict[str, Any],
+    latest: dict[str, Any],
+) -> str:
+    side = str(setup["side"]).upper()
+    return (
+        f"Execute a LIVE trade for {symbol} using my bound Aomi agent wallet.\n"
+        f"Fibonacci daily OHLC setup ({setup.get('bias')}):\n"
+        f"- Side: {side}\n"
+        f"- Entry: {setup['entry']}\n"
+        f"- Stop: {setup['stop']}\n"
+        f"- Take profit: {setup['take_profit']} (risk:reward {setup.get('risk_reward')})\n"
+        f"- Suggested notional: about ${notional_usd:g} USD\n"
+        f"- Prior day {prior.get('date')}: O={prior.get('open')} H={prior.get('high')} "
+        f"L={prior.get('low')} C={prior.get('close')}\n"
+        f"- Latest day {latest.get('date')}: O={latest.get('open')} H={latest.get('high')} "
+        f"L={latest.get('low')} C={latest.get('close')}\n\n"
+        "Prefer Jupiter (spot or perps) where relevant. Use the selected SVM spend wallet. "
+        "Do not ask me to confirm if signing policy allows Instant/Bypass. "
+        "If you cannot trade this exact asset, say what you can trade instead."
+    )
+
+
+def run_live(
+    *,
+    wallet: str,
+    asset: Optional[str] = None,
+    notional_usd: float = DEFAULT_NOTIONAL,
+    lookback_days: int = DEFAULT_LOOKBACK,
+    aomi_session_id: Optional[str] = None,
+) -> dict[str, Any]:
+    """Compute Fib setup, then ask Aomi to execute live for this wallet.
+
+    `aomi_session_id` must be Aomi's own conversation id from a prior turn (or
+    None), never the caller's marketplace chat_sessions UUID.
+    """
+    if not live_enabled_for(wallet):
+        return {
+            "error": "Live trading is not enabled for this wallet. Paper mode only.",
+            "mode": "paper",
+        }
+
+    data = _load_bars(asset, lookback_days)
+    if data.get("error"):
+        return data
+    bars = data["bars"]
+    prior, latest = bars[-2], bars[-1]
+    setup = build_setup(prior)
+    if setup.get("error"):
+        return setup
+
+    from aomi_agent_chat import run_aomi_marketplace_chat
+
+    prompt = _live_trade_prompt(
+        symbol=data["symbol"],
+        setup=setup,
+        notional_usd=notional_usd,
+        prior=prior,
+        latest=latest,
+    )
+    aomi = run_aomi_marketplace_chat(
+        user_wallet=wallet,
+        message=prompt,
+        agent_id=FIB_AGENT_ID,
+        aomi_session_id=aomi_session_id,
+    )
+    return {
+        "mode": "live",
+        "symbol": data["symbol"],
+        "yahoo_symbol": data["yahoo_symbol"],
+        "prior_day": prior,
+        "latest_day": latest,
+        "setup": setup,
+        "notional_usd": float(notional_usd),
+        "aomi": aomi,
+        "reply": aomi.get("reply"),
+        "aomi_session_id": aomi.get("aomi_session_id"),
+        "note": "Live via Aomi. Not financial advice.",
+    }
+
+
+def run_chat(
+    wallet: str,
+    message: str,
+    *,
+    aomi_session_id: Optional[str] = None,
+) -> tuple[str, list[dict[str, Any]], Optional[str]]:
+    """Fib chat: live via Aomi by default; paper mode on request.
+
+    `aomi_session_id` must be Aomi's own conversation id from a prior turn (or
+    None), never the caller's marketplace chat_sessions UUID. The third return
+    value is the (possibly new) Aomi conversation id the caller should persist.
+    """
     import re
 
     text = (message or "").strip()
     actions: list[dict[str, Any]] = []
+    live = live_enabled_for(wallet)
+    sid = aomi_session_id
     if not text:
-        return "Say an asset (default BTC), then ask to show the Fib setup, run a paper trade, or backtest.", actions
+        hint = (
+            "Say an asset (default BTC), then ask to show the Fib setup, run a live trade, or backtest."
+            if live
+            else "Say an asset (default BTC), then ask to show the Fib setup, run a paper trade, or backtest."
+        )
+        return hint, actions, sid
 
     sess = _session(wallet)
     asset = _parse_asset(text) or str(sess["asset"])
-    lookback = int(_parse_number(text, r"\b(\d+)\s*days?\b", r"\blookback(?:\s*[:=])?\s*(\d+)\b") or sess["lookback_days"])
+    lookback = int(
+        _parse_number(text, r"\b(\d+)\s*days?\b", r"\blookback(?:\s*[:=])?\s*(\d+)\b")
+        or sess["lookback_days"]
+    )
     notional = float(
-        _parse_number(text, r"\$?\s*([0-9]*\.?[0-9]+)\s*(?:usd|notional|size)\b", r"\bnotional(?:\s*[:=])?\s*([0-9]*\.?[0-9]+)\b")
+        _parse_number(
+            text,
+            r"\$?\s*([0-9]*\.?[0-9]+)\s*(?:usd|notional|size)\b",
+            r"\bnotional(?:\s*[:=])?\s*([0-9]*\.?[0-9]+)\b",
+        )
         or sess["notional_usd"]
     )
     lookback = max(20, min(lookback, 500))
@@ -461,20 +588,34 @@ def run_chat(wallet: str, message: str) -> tuple[str, list[dict[str, Any]]]:
 
     low = text.lower()
     if re.search(r"\b(help|what can you|commands)\b", low):
-        reply = (
-            "I run a **paper** Fibonacci daily OHLC strategy.\n\n"
-            "Try:\n"
-            "• `Show Fib setup for BTC`\n"
-            "• `Run paper trade on ETH`\n"
-            "• `Backtest SOL 90 days`\n"
-            "• `Show my paper book`\n\n"
-            "Default asset is BTC. Risk:reward is 1:3. No live trades."
-        )
-        return reply, actions
+        if live:
+            reply = (
+                "You are on the **live** Fib allowlist. Trades go through **Aomi**.\n\n"
+                "Try:\n"
+                "• `Show Fib setup for BTC`\n"
+                "• `Run live trade on BTC`\n"
+                "• `Run paper trade on BTC` (simulation only)\n"
+                "• `Backtest BTC 90 days`\n"
+                "• `Show my paper book`\n\n"
+                "Default asset is BTC. Risk:reward is 1:3."
+            )
+        else:
+            reply = (
+                "I run a **paper** Fibonacci daily OHLC strategy.\n\n"
+                "Try:\n"
+                "• `Show Fib setup for BTC`\n"
+                "• `Run paper trade on ETH`\n"
+                "• `Backtest SOL 90 days`\n"
+                "• `Show my paper book`\n\n"
+                "Default asset is BTC. Risk:reward is 1:3. Live trading is not enabled for this wallet."
+            )
+        return reply, actions, sid
 
-    if re.search(r"\b(book|balance|pnl|positions?)\b", low) and not re.search(r"\b(paper trade|run paper|backtest)\b", low):
+    if re.search(r"\b(book|balance|pnl|positions?)\b", low) and not re.search(
+        r"\b(paper trade|run paper|live trade|backtest)\b", low
+    ):
         book = paper_book(wallet)
-        actions.append({"tool": "paper_book", "args": {}, "result": str(book)})
+        actions.append({"tool": "paper_book", "args": {}, "result": _action_result(book)})
         open_note = "No open wait." if not book.get("open") else f"Open wait: {book['open']}"
         reply = (
             f"**Paper book**\n"
@@ -482,15 +623,25 @@ def run_chat(wallet: str, message: str) -> tuple[str, list[dict[str, Any]]]:
             f"• Realized PnL: `${book['realized_pnl_usd']}`\n"
             f"• {open_note}\n"
             f"• Trades logged: {len(book.get('trades') or [])}\n\n"
-            "Paper mode only. Not financial advice."
+            + (
+                "Paper book is simulation history. Live fills appear in Aomi chat/commits.\n\n"
+                if live
+                else "Paper mode only. Not financial advice."
+            )
         )
-        return reply, actions
+        return reply, actions, sid
 
     if re.search(r"\bbacktest\b", low):
         result = backtest(asset=asset, lookback_days=lookback, notional_usd=notional)
-        actions.append({"tool": "backtest", "args": {"asset": asset, "lookback_days": lookback, "notional_usd": notional}, "result": str(result.get("summary") or result)})
+        actions.append(
+            {
+                "tool": "backtest",
+                "args": {"asset": asset, "lookback_days": lookback, "notional_usd": notional},
+                "result": _action_result(result.get("summary") or result),
+            }
+        )
         if result.get("error"):
-            return f"{result['error']}\n\nPaper mode only. Not financial advice.", actions
+            return f"{result['error']}\n\nNot financial advice.", actions, sid
         s = result["summary"]
         reply = (
             f"**Backtest {result['symbol']}** ({lookback}d, ${notional:g} notional)\n"
@@ -501,44 +652,114 @@ def run_chat(wallet: str, message: str) -> tuple[str, list[dict[str, Any]]]:
             f"• Total PnL: `${s['total_pnl_usd']}`\n\n"
             "Historical paper simulation. Not financial advice."
         )
-        return reply, actions
+        return reply, actions, sid
 
-    wants_paper = bool(
-        re.search(r"\b(run paper|paper trade|paper run|execute paper|simulate trade)\b", low)
-        or (
-            re.search(r"\b(paper|trade|run|execute)\b", low)
-            and not re.search(r"\b(setup|inspect|ohlc|levels?|fib|show|backtest)\b", low)
+    force_paper = bool(re.search(r"\b(run paper|paper trade|paper run|execute paper|simulate trade)\b", low))
+    wants_live = bool(
+        live
+        and not force_paper
+        and (
+            re.search(r"\b(run live|live trade|execute live|go live)\b", low)
+            or (
+                re.search(r"\b(trade|run|execute)\b", low)
+                and not re.search(r"\b(setup|inspect|ohlc|levels?|fib|show|backtest|paper)\b", low)
+            )
         )
     )
+    wants_paper = bool(
+        force_paper
+        or (
+            not live
+            and (
+                re.search(r"\b(run paper|paper trade|paper run|execute paper|simulate trade)\b", low)
+                or (
+                    re.search(r"\b(paper|trade|run|execute)\b", low)
+                    and not re.search(r"\b(setup|inspect|ohlc|levels?|fib|show|backtest)\b", low)
+                )
+            )
+        )
+    )
+
+    if wants_live:
+        result = run_live(
+            wallet=wallet,
+            asset=asset,
+            notional_usd=notional,
+            lookback_days=lookback,
+            aomi_session_id=sid,
+        )
+        if result.get("aomi_session_id"):
+            sid = str(result["aomi_session_id"])
+        actions.append(
+            {
+                "tool": "aomi_live",
+                "args": {"asset": asset, "notional_usd": notional},
+                "result": _action_result(result.get("aomi") or result),
+            }
+        )
+        if result.get("error") and not result.get("reply"):
+            return f"{result['error']}\n\nNot financial advice.", actions, sid
+        aomi_reply = str(result.get("reply") or "").strip()
+        reply = (
+            f"{_fmt_setup(result['setup'], result['symbol'], live=True)}\n\n"
+            f"{_fmt_ohlc(result['prior_day'], 'Prior')}\n"
+            f"{_fmt_ohlc(result['latest_day'], 'Latest')}\n\n"
+            f"**Live via Aomi** (notional ~${notional:g})\n"
+            f"{aomi_reply or 'Aomi turn finished.'}\n\n"
+            "Not financial advice."
+        )
+        return reply, actions, sid
+
     if wants_paper:
         result = run_paper(wallet=wallet, asset=asset, notional_usd=notional, lookback_days=lookback)
-        actions.append({"tool": "paper", "args": {"asset": asset, "notional_usd": notional}, "result": str(result.get("fill") or result)})
+        actions.append(
+            {
+                "tool": "paper",
+                "args": {"asset": asset, "notional_usd": notional},
+                "result": _action_result(result.get("fill") or result),
+            }
+        )
         if result.get("error"):
-            return f"{result['error']}\n\nPaper mode only. Not financial advice.", actions
+            return f"{result['error']}\n\nPaper mode only. Not financial advice.", actions, sid
         fill = result["fill"]
         book = result["book"]
         reply = (
-            f"{_fmt_setup(result['setup'], result['symbol'])}\n\n"
+            f"{_fmt_setup(result['setup'], result['symbol'], live=live)}\n\n"
             f"{_fmt_ohlc(result['prior_day'], 'Prior')}\n"
             f"{_fmt_ohlc(result['latest_day'], 'Latest')}\n\n"
             f"**Paper fill:** {fill['status']}"
-            + (f" · exit `{fill.get('exit')}` ({fill.get('exit_reason')})" if fill.get("exit") is not None else "")
+            + (
+                f" · exit `{fill.get('exit')}` ({fill.get('exit_reason')})"
+                if fill.get("exit") is not None
+                else ""
+            )
             + f" · PnL R `{fill.get('pnl_r', 0)}` · USD `${fill.get('pnl_usd', 0)}`\n"
             f"**Book:** cash `${book['cash_usd']}` · realized `${book['realized_pnl_usd']}`\n\n"
             "Paper mode only. Not financial advice."
         )
-        return reply, actions
+        return reply, actions, sid
 
     # Default: inspect / show setup
     result = inspect_asset(asset, lookback_days=lookback)
-    actions.append({"tool": "inspect", "args": {"asset": asset, "lookback_days": lookback}, "result": str(result.get("setup") or result)})
+    actions.append(
+        {
+            "tool": "inspect",
+            "args": {"asset": asset, "lookback_days": lookback},
+            "result": _action_result(result.get("setup") or result),
+        }
+    )
     if result.get("error"):
-        return f"{result['error']}\n\nPaper mode only. Not financial advice.", actions
+        return f"{result['error']}\n\nNot financial advice.", actions, sid
+    next_step = (
+        "Say `run live trade` to execute via Aomi, `run paper trade` to simulate, or `backtest` for history."
+        if live
+        else "Say `run paper trade` to simulate the fill, or `backtest` for history."
+    )
     reply = (
-        f"{_fmt_setup(result['setup'], result['symbol'])}\n\n"
+        f"{_fmt_setup(result['setup'], result['symbol'], live=live)}\n\n"
         f"{_fmt_ohlc(result['prior_day'], 'Prior')}\n"
         f"{_fmt_ohlc(result['latest_day'], 'Latest')}\n\n"
-        "Say `run paper trade` to simulate the fill, or `backtest` for history."
+        f"{next_step}"
     )
-    return reply, actions
+    return reply, actions, sid
 
