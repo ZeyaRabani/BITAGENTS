@@ -678,6 +678,54 @@ def chat_history(
     }
 
 
+def _approval_context(auth_wallet: str, agent_id: str) -> tuple[str, str]:
+    """(developer Aomi token, this user's Aomi thread) or raise."""
+    from aomi_client_api import resolve_agent_bearer
+    from aomi_config import DEVELOPER_WALLET
+    from aomi_store import get_binding_thread_id
+    from aomi_wallets import normalize_agent_id
+
+    thread = get_binding_thread_id(auth_wallet, normalize_agent_id(agent_id))
+    if not thread:
+        raise HTTPException(status_code=404, detail="No Aomi session for this agent yet")
+    if not DEVELOPER_WALLET:
+        raise HTTPException(status_code=500, detail="DEVELOPER_WALLET is not set")
+    token = resolve_agent_bearer(DEVELOPER_WALLET)
+    if not token:
+        raise HTTPException(status_code=401, detail="Developer Aomi OAuth missing")
+    return token, thread
+
+
+@app.get("/chat/approvals")
+def chat_approvals(
+    agent_id: str = Query(..., min_length=1, max_length=64),
+    auth_wallet: str = Depends(require_wallet_session),
+) -> dict[str, Any]:
+    """Trades in this user's Aomi thread that are waiting for approval."""
+    from aomi_transfer import list_pending_approvals
+
+    token, thread = _approval_context(auth_wallet, agent_id)
+    return list_pending_approvals(token, thread)
+
+
+@app.post("/chat/approvals/{commit_id}")
+def chat_decide_approval(
+    commit_id: str,
+    decision: str = Query(..., pattern="^(approve|reject)$"),
+    agent_id: str = Query(..., min_length=1, max_length=64),
+    auth_wallet: str = Depends(require_wallet_session),
+) -> dict[str, Any]:
+    """The signed-in user approves/rejects a trade; we relay it to Aomi."""
+    from aomi_transfer import decide_commit
+
+    token, thread = _approval_context(auth_wallet, agent_id)
+    result = decide_commit(token, thread, commit_id, approve=decision == "approve")
+    if result.get("error"):
+        status = int(result.get("status_code") or 400)
+        raise HTTPException(status_code=status if 400 <= status < 600 else 400, detail=result)
+    return {"ok": True, "commit": result}
+
+
 @app.get("/chat/poll")
 def chat_poll(
     agent_id: str = Query(..., min_length=1, max_length=64),

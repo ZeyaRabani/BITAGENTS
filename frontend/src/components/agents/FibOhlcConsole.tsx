@@ -2,6 +2,7 @@
 
 import { FormEvent, useEffect, useMemo, useRef, useState } from "react";
 import { Panel } from "@/components/AppShell";
+import { PendingApprovals } from "@/components/agents/PendingApprovals";
 import { LegalSignInNotice } from "@/components/legal/LegalSignInNotice";
 import { useDcaWalletAuth } from "@/hooks/useDcaWalletAuth";
 import { useChatHistory } from "@/hooks/useChatHistory";
@@ -262,6 +263,7 @@ export function FibOhlcConsole() {
             )}
             <div ref={chatEndRef} />
           </div>
+          <PendingApprovals agentId="fib_ohlc" token={token ?? null} />
           <form onSubmit={onSubmit} className="mt-4 border-t border-grid pt-4">
             <div className="flex flex-col gap-3 sm:flex-row">
               <input

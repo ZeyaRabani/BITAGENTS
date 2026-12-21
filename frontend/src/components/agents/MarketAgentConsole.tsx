@@ -3,6 +3,7 @@
 import { FormEvent, useEffect, useRef, useState } from "react";
 import { Panel } from "@/components/AppShell";
 import { ConfirmDialog } from "@/components/ui/ConfirmDialog";
+import { PendingApprovals } from "@/components/agents/PendingApprovals";
 import { LegalSignInNotice } from "@/components/legal/LegalSignInNotice";
 import {
   explorerUrlForSignature,
@@ -149,7 +150,12 @@ export function MarketAgentConsole({
         },
       });
       if (data.session_id) setSessionId(data.session_id);
-      const mapped = mapApiActions(data.actions ?? []);
+      const apiActions = (data.actions ?? []).map((a) => ({
+        tool: a.tool,
+        args: a.args ?? {},
+        result: typeof a.result === "string" ? a.result : JSON.stringify(a.result ?? ""),
+      }));
+      const mapped = mapApiActions(apiActions);
       setActions((current) => [...current, ...mapped]);
       const errors = mapped.map((item) => item.error).filter((item): item is string => Boolean(item));
       setMessages((current) =>
@@ -159,7 +165,7 @@ export function MarketAgentConsole({
             : m
         )
       );
-      const pending = findLatestConfirmationRequired(data.actions ?? []);
+      const pending = findLatestConfirmationRequired(apiActions);
       if (pending) {
         setConfirmMessage(pending.message);
         setConfirmOpen(true);
@@ -265,6 +271,7 @@ export function MarketAgentConsole({
             )}
             <div ref={chatEndRef} />
           </div>
+          <PendingApprovals agentId={agentId} token={token ?? null} />
           <form onSubmit={onSubmit} className="mt-4 border-t border-grid pt-4">
             <div className="flex flex-col gap-3 sm:flex-row">
               <input

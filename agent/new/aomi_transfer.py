@@ -155,6 +155,7 @@ def fetch_aomi_chat_transcript(
                 return hit[1]
     messages: list[dict[str, str]] = []
     events: list[dict[str, Any]] = []
+    commits_by_id: dict[str, dict[str, Any]] = {}
     cursor: Optional[str] = None
     for _ in range(40):
         path = f"/v1/agent/chat/{sid}?wait=0"
@@ -176,13 +177,21 @@ def fetch_aomi_chat_transcript(
         sid = _page_session(page) or sid
         page_events = [e for e in (page.get("events") or []) if isinstance(e, dict)]
         events.extend(page_events)
+        for commit in page.get("commits") or []:
+            if isinstance(commit, dict) and commit.get("commit_id"):
+                commits_by_id[str(commit["commit_id"])] = commit
         messages.extend(_message_events_to_chat(page_events))
         cursor = _page_cursor(page) or cursor
         if not page.get("has_more"):
             break
         if not page_events and not page.get("has_more"):
             break
-    result = {"messages": messages, "events": events, "aomi_session_id": sid}
+    result = {
+        "messages": messages,
+        "events": events,
+        "commits": list(commits_by_id.values()),
+        "aomi_session_id": sid,
+    }
     with _TRANSCRIPT_CACHE_LOCK:
         _TRANSCRIPT_CACHE[sid] = (time.time(), result)
         if len(_TRANSCRIPT_CACHE) > 64:
@@ -383,6 +392,68 @@ def remember_turn_poll(
         dead = [k for k, v in _TURN_POLL.items() if float(v.get("updated_at") or 0) < cutoff]
         for k in dead:
             _TURN_POLL.pop(k, None)
+
+
+def _approval_view(view: dict[str, Any]) -> dict[str, Any]:
+    review = view.get("review") if isinstance(view.get("review"), dict) else {}
+    approval = view.get("approval") if isinstance(view.get("approval"), dict) else {}
+    return {
+        "commit_id": view.get("commit_id"),
+        "version": view.get("version"),
+        "review_digest": review.get("digest") or "",
+        "state": view.get("state"),
+        "chain_family": view.get("chain_family"),
+        "chain_ref": view.get("chain_ref"),
+        "can_approve": bool(view.get("can_approve")),
+        "expires_at": approval.get("expires_at"),
+        "review": {"request": review.get("request"), "legs": review.get("legs") or []},
+        "sign_url": view.get("sign_url"),
+    }
+
+
+def list_pending_approvals(token: str, session_id: str) -> dict[str, Any]:
+    """Commits in this Aomi thread that are waiting for approval."""
+    transcript = fetch_aomi_chat_transcript(token, session_id)
+    if transcript.get("error"):
+        return {"error": transcript.get("error"), "approvals": []}
+    approvals: list[dict[str, Any]] = []
+    for commit in transcript.get("commits") or []:
+        if str(commit.get("state") or "") != "awaiting_approval":
+            continue
+        # The page copy can be stale; the commit ref view is authoritative.
+        view = aomi_request("GET", f"/v1/commits/{commit['commit_id']}", token=token)
+        if view.get("error") or str(view.get("state") or "") != "awaiting_approval":
+            continue
+        approvals.append(_approval_view(view))
+    return {"approvals": approvals, "aomi_session_id": session_id}
+
+
+def decide_commit(
+    token: str, session_id: str, commit_id: str, *, approve: bool
+) -> dict[str, Any]:
+    """Approve or reject a commit, only if it belongs to the caller's own thread."""
+    view = aomi_request("GET", f"/v1/commits/{commit_id}", token=token)
+    if view.get("error"):
+        return {"error": view.get("error"), "detail": view.get("detail")}
+    if str(view.get("thread_id") or "") != str(session_id):
+        return {"error": "commit_not_in_session", "status_code": 403}
+    if str(view.get("state") or "") != "awaiting_approval":
+        return {"error": f"commit is {view.get('state')}, not awaiting approval", "status_code": 409}
+    version = view.get("version")
+    if approve:
+        review = view.get("review") if isinstance(view.get("review"), dict) else {}
+        body = {"version": version, "review_digest": review.get("digest") or ""}
+        res = aomi_request("POST", f"/v1/commits/{commit_id}/approve", token=token, body=body)
+        if res.get("error") and (
+            int(res.get("status_code") or 0) == 403 or "commit_approval_forbidden" in str(res)
+        ):
+            res["hint"] = (
+                "Aomi only lets the app approve when the wallet's ask mode is "
+                "'Ask in your app' (or Instant). Set it once in aomi.chat Settings → "
+                f"Connections, or approve at {view.get('sign_url') or AOMI_PORTAL_URL}."
+            )
+        return res
+    return aomi_request("POST", f"/v1/commits/{commit_id}/reject", token=token, body={"version": version})
 
 
 def poll_aomi_session_reply(
