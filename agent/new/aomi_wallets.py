@@ -244,17 +244,23 @@ def ensure_binding(owner_wallet: str, agent_id: str) -> dict[str, Any]:
         if wid and mode not in ("instant", "bypass", "auto"):
             from aomi_oauth import account_token, pipeline_token
 
-            instant_result = set_agent_wallets_instant(
-                token,
-                [wid],
-                alt_tokens=[
-                    account_token(DEVELOPER_WALLET) or "",
-                    pipeline_token(DEVELOPER_WALLET) or "",
-                ],
-            )
-            if instant_result.get("error"):
-                # Device OAuth agent grants often cannot PUT portal connections.
-                # Wallet is still usable; set Instant once on the Aomi portal.
+            # provision_named_agent_wallet already proposed Instant for a fresh
+            # wallet; proposing again would replace the pending approval link.
+            already_proposed = bool(instant_result) and not instant_result.get("skipped")
+            if not already_proposed:
+                instant_result = set_agent_wallets_instant(
+                    token,
+                    [wid],
+                    alt_tokens=[
+                        account_token(DEVELOPER_WALLET) or "",
+                        pipeline_token(DEVELOPER_WALLET) or "",
+                    ],
+                )
+            if instant_result.get("pending_approval"):
+                # Instant was proposed; trades wait for the admin until approved.
+                for url in instant_result.get("approval_urls") or []:
+                    print(f"  ℹ️  Approve Instant for {want_name}: {url}")
+            elif instant_result.get("error"):
                 print(
                     f"  ⚠️  set instant mode failed for wallet {chosen.get('address')} "
                     f"({want_name}): {instant_result.get('error')} "
