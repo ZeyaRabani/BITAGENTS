@@ -13,6 +13,8 @@ import { mapApiActions, type AgentAction } from "@/lib/dcaAgentClient";
 import { useDcaWalletAuth } from "@/hooks/useDcaWalletAuth";
 import { useChatHistory } from "@/hooks/useChatHistory";
 import { sendAomiAgentChat } from "@/lib/aomiChatClient";
+import { AomiReply } from "@/components/agents/AomiReply";
+import type { AomiReplyReferences } from "@/lib/aomiReply";
 import { useWallet } from "@solana/wallet-adapter-react";
 
 const HISTORY_PREVIEW_COUNT = 4;
@@ -21,6 +23,7 @@ type ChatMessage = {
   id: string;
   role: "user" | "assistant";
   content: string;
+  references?: AomiReplyReferences;
   errors?: string[];
 };
 
@@ -79,6 +82,7 @@ export function MarketAgentConsole({
         id: `history-${i}`,
         role: m.role,
         content: m.content,
+        references: m.references,
       }));
       return introMsg ? [introMsg, ...historyMsgs] : historyMsgs;
     });
@@ -143,9 +147,11 @@ export function MarketAgentConsole({
         message: text,
         sessionId,
         onStatus: setStatusHint,
-        onPartialReply: (reply) => {
+        onPartialReply: (reply, references) => {
           setMessages((current) =>
-            current.map((m) => (m.id === agentMsgId ? { ...m, content: reply } : m))
+            current.map((m) =>
+              m.id === agentMsgId ? { ...m, content: reply, references: references ?? m.references } : m
+            )
           );
         },
       });
@@ -161,7 +167,12 @@ export function MarketAgentConsole({
       setMessages((current) =>
         current.map((m) =>
           m.id === agentMsgId
-            ? { ...m, content: data.reply || m.content || "No reply.", errors }
+            ? {
+                ...m,
+                content: data.reply || m.content || "No reply.",
+                references: data.references ?? m.references,
+                errors,
+              }
             : m
         )
       );
@@ -249,9 +260,13 @@ export function MarketAgentConsole({
                 <div className="mb-1.5 font-mono text-[10px] uppercase tracking-[0.18em] text-signal">
                   {msg.role === "user" ? "You" : "Agent"}
                 </div>
-                <p className="whitespace-pre-wrap">
-                  {msg.content || (busy && msg.role === "assistant" ? statusHint || "Working…" : "")}
-                </p>
+                {msg.role === "assistant" && msg.content ? (
+                  <AomiReply text={msg.content} references={msg.references} />
+                ) : (
+                  <p className="whitespace-pre-wrap">
+                    {msg.content || (busy && msg.role === "assistant" ? statusHint || "Working…" : "")}
+                  </p>
+                )}
                 {msg.errors && msg.errors.length > 0 && (
                   <div className="mt-3 space-y-1 border-t border-warn/30 pt-3">
                     <div className="font-mono text-[10px] uppercase tracking-[0.16em] text-warn">Error</div>

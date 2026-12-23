@@ -1,4 +1,10 @@
-export type AomiChatMessage = { role: "user" | "assistant"; content: string };
+import type { AomiReplyReferences } from "@/lib/aomiReply";
+
+export type AomiChatMessage = {
+  role: "user" | "assistant";
+  content: string;
+  references?: AomiReplyReferences;
+};
 
 export type AomiChatResult = {
   reply: string;
@@ -7,6 +13,7 @@ export type AomiChatResult = {
   pending?: boolean;
   status_hint?: string | null;
   poll_cursor?: string | null;
+  references?: AomiReplyReferences;
   actions?: { tool: string; args?: Record<string, unknown>; result?: unknown }[];
   detail?: string;
   error?: string;
@@ -47,10 +54,10 @@ function looksLikeInterimThinking(text: string): boolean {
   return starters.some((s) => lowered.startsWith(s) || lowered.slice(0, 80).includes(s));
 }
 
-function assistantTextsAfterUser(
+function assistantMessagesAfterUser(
   messages: AomiChatMessage[],
   afterUser: string
-): string[] {
+): AomiChatMessage[] {
   const needle = afterUser.trim();
   if (!messages.length) return [];
 
@@ -82,15 +89,33 @@ function assistantTextsAfterUser(
   }
   if (lastUserIdx < 0) return [];
 
-  const texts: string[] = [];
+  const found: AomiChatMessage[] = [];
   for (let i = lastUserIdx + 1; i < messages.length; i += 1) {
     const role = normalizeRole(messages[i].role);
     if (role === "user") break;
     if (role === "assistant" && messages[i].content.trim()) {
-      texts.push(messages[i].content.trim());
+      found.push(messages[i]);
     }
   }
-  return texts;
+  return found;
+}
+
+function assistantTextsAfterUser(
+  messages: AomiChatMessage[],
+  afterUser: string
+): string[] {
+  return assistantMessagesAfterUser(messages, afterUser).map((m) => m.content.trim());
+}
+
+function mergeReferences(messages: AomiChatMessage[]): AomiReplyReferences | undefined {
+  const merged: AomiReplyReferences = {};
+  for (const message of messages) {
+    if (!message.references) continue;
+    for (const [key, fact] of Object.entries(message.references)) {
+      merged[key] = key in merged ? null : fact;
+    }
+  }
+  return Object.keys(merged).length ? merged : undefined;
 }
 
 /**
@@ -139,11 +164,12 @@ async function waitForHistoryReply(options: {
   sessionId?: string;
   seed?: AomiChatResult;
   onStatus?: (hint: string) => void;
-  onPartialReply?: (reply: string) => void;
+  onPartialReply?: (reply: string, references?: AomiReplyReferences) => void;
 }): Promise<AomiChatResult> {
   const { agentId, token, message, sessionId, seed, onStatus, onPartialReply } = options;
   let data: AomiChatResult = { reply: "", ...seed };
   let lastSnapshot = "";
+  let lastReferences: AomiReplyReferences | undefined;
   let stableCount = 0;
   const startedAt = Date.now();
 
@@ -154,14 +180,17 @@ async function waitForHistoryReply(options: {
 
     try {
       const hist = await loadAomiChatHistory(agentId, token);
-      const texts = assistantTextsAfterUser(hist.messages, message);
+      const turn = assistantMessagesAfterUser(hist.messages, message);
+      const texts = turn.map((m) => m.content.trim());
       const snapshot = texts.join("\n\n").trim();
+      const references = mergeReferences(turn);
+      lastReferences = references;
 
       if (snapshot && snapshot !== lastSnapshot) {
         lastSnapshot = snapshot;
         stableCount = 1;
         // Show whatever Aomi has so far (including early "I'll check…").
-        onPartialReply?.(snapshot);
+        onPartialReply?.(snapshot, references);
         data = {
           ...data,
           session_id: hist.session_id || data.session_id || sessionId,
@@ -188,6 +217,7 @@ async function waitForHistoryReply(options: {
         return {
           ...data,
           reply: snapshot,
+          references,
           pending: false,
           session_id: hist.session_id || data.session_id || sessionId,
           aomi_session_id: hist.aomi_session_id || data.aomi_session_id,
@@ -201,7 +231,7 @@ async function waitForHistoryReply(options: {
   }
 
   if (lastSnapshot) {
-    return { ...data, reply: lastSnapshot, pending: false };
+    return { ...data, reply: lastSnapshot, references: lastReferences, pending: false };
   }
   throw new Error("Aomi is still working on that. Try again in a moment.");
 }
@@ -217,7 +247,7 @@ export async function sendAomiAgentChat(options: {
   message: string;
   sessionId?: string;
   onStatus?: (hint: string) => void;
-  onPartialReply?: (reply: string) => void;
+  onPartialReply?: (reply: string, references?: AomiReplyReferences) => void;
 }): Promise<AomiChatResult> {
   const { chatUrl, agentId, token, message, sessionId, onStatus, onPartialReply } = options;
 
@@ -284,7 +314,8 @@ export async function loadAomiChatHistory(
       if (role !== "user" && role !== "assistant") return null;
       const content = String((m as AomiChatMessage).content || "").trim();
       if (!content) return null;
-      return { role, content };
+      const references = (m as AomiChatMessage).references;
+      return references ? { role, content, references } : { role, content };
     })
     .filter((m): m is AomiChatMessage => Boolean(m));
   return {

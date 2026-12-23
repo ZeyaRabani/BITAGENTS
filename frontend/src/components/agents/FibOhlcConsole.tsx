@@ -7,6 +7,8 @@ import { LegalSignInNotice } from "@/components/legal/LegalSignInNotice";
 import { useDcaWalletAuth } from "@/hooks/useDcaWalletAuth";
 import { useChatHistory } from "@/hooks/useChatHistory";
 import { sendAomiAgentChat } from "@/lib/aomiChatClient";
+import { AomiReply } from "@/components/agents/AomiReply";
+import type { AomiReplyReferences } from "@/lib/aomiReply";
 import { useWallet } from "@solana/wallet-adapter-react";
 import { fibOhlcApi, type FibBook } from "@/lib/fibOhlcClient";
 
@@ -16,6 +18,7 @@ type ChatMessage = {
   id: string;
   role: "user" | "assistant";
   content: string;
+  references?: AomiReplyReferences;
 };
 
 type ActionRow = {
@@ -82,6 +85,7 @@ export function FibOhlcConsole() {
         id: `history-${i}`,
         role: m.role,
         content: m.content,
+        references: m.references,
       }));
       return introMsg ? [introMsg, ...historyMsgs] : historyMsgs;
     });
@@ -153,9 +157,11 @@ export function FibOhlcConsole() {
         message: text,
         sessionId,
         onStatus: setStatusHint,
-        onPartialReply: (reply) => {
+        onPartialReply: (reply, references) => {
           setMessages((current) =>
-            current.map((m) => (m.id === agentMsgId ? { ...m, content: reply } : m))
+            current.map((m) =>
+              m.id === agentMsgId ? { ...m, content: reply, references: references ?? m.references } : m
+            )
           );
         },
       });
@@ -168,7 +174,13 @@ export function FibOhlcConsole() {
       setActions((current) => [...current, ...nextActions]);
       setMessages((current) =>
         current.map((m) =>
-          m.id === agentMsgId ? { ...m, content: data.reply || m.content || "No reply." } : m
+          m.id === agentMsgId
+            ? {
+                ...m,
+                content: data.reply || m.content || "No reply.",
+                references: data.references ?? m.references,
+              }
+            : m
         )
       );
     } catch (err) {
@@ -253,7 +265,11 @@ export function FibOhlcConsole() {
                 <div className="mb-1.5 font-mono text-[10px] uppercase tracking-[0.18em] text-signal">
                   {msg.role === "user" ? "You" : "Agent"}
                 </div>
-                <p className="whitespace-pre-wrap">{msg.content}</p>
+                {msg.role === "assistant" ? (
+                  <AomiReply text={msg.content} references={msg.references} />
+                ) : (
+                  <p className="whitespace-pre-wrap">{msg.content}</p>
+                )}
               </div>
             ))}
             {busy && (

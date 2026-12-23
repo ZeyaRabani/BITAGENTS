@@ -91,21 +91,86 @@ def _event_text(event: dict[str, Any]) -> str:
     return ""
 
 
-def _message_events_to_chat(events: list[Any]) -> list[dict[str, str]]:
-    out: list[dict[str, str]] = []
+_CHIP_KEYS = (
+    "kind",
+    "label",
+    "icon",
+    "symbol",
+    "chain",
+    "address",
+    "badge",
+    "name",
+    "amount",
+    "vouched",
+)
+
+
+def _display_references(event: dict[str, Any]) -> dict[str, Any]:
+    display = event.get("display")
+    if not isinstance(display, dict):
+        return {}
+    refs = display.get("references")
+    return refs if isinstance(refs, dict) else {}
+
+
+def _slim_reference(fact: Any) -> Optional[dict[str, Any]]:
+    if not isinstance(fact, dict):
+        return None
+    out: dict[str, Any] = {}
+    entity = fact.get("entity")
+    if isinstance(entity, str) and entity:
+        out["entity"] = entity
+    chip = fact.get("chip")
+    if isinstance(chip, dict):
+        slim = {k: chip[k] for k in _CHIP_KEYS if k in chip and chip[k] is not None}
+        if slim:
+            out["chip"] = slim
+    return out or None
+
+
+def _merge_references(bucket: dict[str, Any], incoming: dict[str, Any]) -> None:
+    """Keep Aomi's rule: a handle that appears twice in one answer is ambiguous."""
+    for key, fact in incoming.items():
+        if not isinstance(key, str) or not key:
+            continue
+        slim = _slim_reference(fact)
+        if key in bucket:
+            bucket[key] = None
+        else:
+            bucket[key] = slim
+
+
+def _message_events_to_chat(events: list[Any]) -> list[dict[str, Any]]:
+    """User/assistant text, plus the tool display references for each reply.
+
+    Aomi leaves `{{wallet:…}}` and `{{out:…}}` in the message and the portal
+    fills them from the tool steps of that same answer.
+    """
+    out: list[dict[str, Any]] = []
+    pending: dict[str, Any] = {}
     for event in events:
         if not isinstance(event, dict):
             continue
-        if str(event.get("type") or "") != "message":
+        etype = str(event.get("type") or "")
+        if etype in ("tool_complete", "tool_update", "tool_output"):
+            _merge_references(pending, _display_references(event))
             continue
+        if etype != "message":
+            continue
+        _merge_references(pending, _display_references(event))
         sender = str(event.get("sender") or event.get("role") or "").lower()
         content = _event_text(event)
         if not content:
             continue
         if sender in ("user", "human"):
+            pending = {}
             out.append({"role": "user", "content": content})
         elif sender in ("agent", "assistant"):
-            out.append({"role": "assistant", "content": content})
+            msg: dict[str, Any] = {"role": "assistant", "content": content}
+            refs = {k: v for k, v in pending.items() if v}
+            if refs:
+                msg["references"] = refs
+            out.append(msg)
     return out
 
 
@@ -153,7 +218,7 @@ def fetch_aomi_chat_transcript(
             hit = _TRANSCRIPT_CACHE.get(sid)
             if hit and (time.time() - hit[0]) < cache_ttl:
                 return hit[1]
-    messages: list[dict[str, str]] = []
+    messages: list[dict[str, Any]] = []
     events: list[dict[str, Any]] = []
     commits_by_id: dict[str, dict[str, Any]] = {}
     cursor: Optional[str] = None
@@ -168,7 +233,7 @@ def fetch_aomi_chat_transcript(
                 cursor = None
                 continue
             return {
-                "messages": messages,
+                "messages": _message_events_to_chat(events),
                 "events": events,
                 "aomi_session_id": sid,
                 "error": page.get("error"),
@@ -180,12 +245,12 @@ def fetch_aomi_chat_transcript(
         for commit in page.get("commits") or []:
             if isinstance(commit, dict) and commit.get("commit_id"):
                 commits_by_id[str(commit["commit_id"])] = commit
-        messages.extend(_message_events_to_chat(page_events))
         cursor = _page_cursor(page) or cursor
         if not page.get("has_more"):
             break
         if not page_events and not page.get("has_more"):
             break
+    messages = _message_events_to_chat(events)
     result = {
         "messages": messages,
         "events": events,
