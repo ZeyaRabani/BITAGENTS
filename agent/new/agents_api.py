@@ -345,8 +345,8 @@ def health() -> dict[str, Any]:
                 "paper": "/fib-ohlc/paper",
                 "live": "/fib-ohlc/live",
                 "backtest": "/fib-ohlc/backtest",
-                "mode": "paper+aomi-live-allowlist",
-                "execution": "yahoo daily OHLC fib 61.8% · 1:3 R:R · paper default · Aomi live for allowlisted wallets",
+                "mode": "aomi-live",
+                "execution": "yahoo daily OHLC fib 61.8% · 1:3 R:R · live trades via Aomi for any signed-in wallet",
             },
         },
         "aomi_configured": aomi_configured(),
@@ -669,10 +669,19 @@ def chat_history(
             "source": "aomi",
         }
     loaded = fetch_aomi_chat_messages(token, thread)
+    from aomi_store import get_binding
+    from aomi_transfer import scope_chat_messages
+
+    binding = get_binding(auth_wallet, normalized) or {}
+    messages = scope_chat_messages(
+        list(loaded.get("messages") or []),
+        allowed_address=str(binding.get("aomi_wallet_address") or ""),
+        allowed_ref=str(binding.get("aomi_wallet_ref") or ""),
+    )
     return {
         "session_id": session_id,
         "aomi_session_id": loaded.get("aomi_session_id") or thread,
-        "messages": loaded.get("messages") or [],
+        "messages": messages,
         "error": loaded.get("error"),
         "source": "aomi",
     }
@@ -859,16 +868,14 @@ class FibBody(BaseModel):
 
 @app.get("/fib-ohlc/health")
 def fib_ohlc_health() -> dict[str, Any]:
-    from aomi_config import FIB_LIVE_WALLETS
-
     return {
         "status": "ok",
         "agent": "fib-ohlc",
-        "mode": "aomi-live" if not FIB_LIVE_WALLETS else "paper+aomi-live-allowlist",
+        "mode": "aomi-live",
         "default_asset": "BTC",
         "risk_reward": "1:3",
         "fib_entry": 0.618,
-        "live_wallets": sorted(FIB_LIVE_WALLETS) or None,
+        "live_wallets": None,
         "execution": "aomi",
     }
 

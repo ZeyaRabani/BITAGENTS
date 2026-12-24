@@ -51,16 +51,8 @@ def is_developer_wallet(wallet: str) -> bool:
 
 
 def is_fib_live_wallet(wallet: str) -> bool:
-    """True when this SIWS wallet may execute live Fib trades via Aomi.
-
-    Live via Aomi is the default for every wallet. FIB_LIVE_WALLETS only narrows
-    this back down to an allowlist when an operator sets it.
-    """
-    if not wallet:
-        return False
-    if not FIB_LIVE_WALLETS:
-        return True
-    return wallet.strip() in FIB_LIVE_WALLETS
+    """Any signed-in wallet may run live Fib trades via Aomi."""
+    return bool((wallet or "").strip())
 
 
 def cluster_label() -> str:

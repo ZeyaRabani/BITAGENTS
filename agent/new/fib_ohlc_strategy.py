@@ -590,7 +590,7 @@ def run_chat(
     if re.search(r"\b(help|what can you|commands)\b", low):
         if live:
             reply = (
-                "You are on the **live** Fib allowlist. Trades go through **Aomi**.\n\n"
+                "Live Fib trades go through **Aomi** on your assigned wallet.\n\n"
                 "Try:\n"
                 "• `Show Fib setup for BTC`\n"
                 "• `Run live trade on BTC`\n"

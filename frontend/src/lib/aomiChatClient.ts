@@ -54,40 +54,30 @@ function looksLikeInterimThinking(text: string): boolean {
   return starters.some((s) => lowered.startsWith(s) || lowered.slice(0, 80).includes(s));
 }
 
+function userTurnMatches(content: string, needle: string): boolean {
+  const text = content.trim();
+  return text === needle || text.endsWith(needle);
+}
+
 function assistantMessagesAfterUser(
   messages: AomiChatMessage[],
   afterUser: string
 ): AomiChatMessage[] {
   const needle = afterUser.trim();
-  if (!messages.length) return [];
+  if (!messages.length || !needle) return [];
 
+  // Only the latest user turn counts. Matching an older identical question
+  // (or a substring of one) used to pull every later reply into this bubble.
   let lastUserIdx = -1;
-  for (let i = 0; i < messages.length; i += 1) {
-    if (normalizeRole(messages[i].role) !== "user") continue;
-    if (messages[i].content.trim() === needle) lastUserIdx = i;
-  }
-  if (lastUserIdx < 0 && needle) {
-    for (let i = 0; i < messages.length; i += 1) {
-      if (normalizeRole(messages[i].role) !== "user") continue;
-      const content = messages[i].content.trim();
-      if (
-        content.includes(needle) ||
-        (content.length >= 8 && needle.includes(content))
-      ) {
-        lastUserIdx = i;
-      }
+  for (let i = messages.length - 1; i >= 0; i -= 1) {
+    if (normalizeRole(messages[i].role) === "user") {
+      lastUserIdx = i;
+      break;
     }
   }
-  // We just POSTed this turn - if matching failed, still use the latest user turn.
-  if (lastUserIdx < 0) {
-    for (let i = messages.length - 1; i >= 0; i -= 1) {
-      if (normalizeRole(messages[i].role) === "user") {
-        lastUserIdx = i;
-        break;
-      }
-    }
+  if (lastUserIdx < 0 || !userTurnMatches(messages[lastUserIdx].content, needle)) {
+    return [];
   }
-  if (lastUserIdx < 0) return [];
 
   const found: AomiChatMessage[] = [];
   for (let i = lastUserIdx + 1; i < messages.length; i += 1) {
@@ -97,7 +87,25 @@ function assistantMessagesAfterUser(
       found.push(messages[i]);
     }
   }
-  return found;
+  return collapseStreamingTurn(found);
+}
+
+/** Drop earlier snapshots when a later message is the same reply grown longer. */
+function collapseStreamingTurn(messages: AomiChatMessage[]): AomiChatMessage[] {
+  const out: AomiChatMessage[] = [];
+  for (const message of messages) {
+    const prev = out[out.length - 1];
+    const next = message.content.trim();
+    const before = prev?.content.trim() || "";
+    if (prev && next.startsWith(before) && next.length > before.length) {
+      out[out.length - 1] = message;
+    } else if (prev && before.startsWith(next)) {
+      continue;
+    } else {
+      out.push(message);
+    }
+  }
+  return out;
 }
 
 function assistantTextsAfterUser(
@@ -136,7 +144,8 @@ export function replyFromHistoryMessages(
   ) {
     return null;
   }
-  return texts.join("\n\n");
+  const finals = texts.filter((text) => !looksLikeInterimThinking(text));
+  return (finals.length ? finals : texts).join("\n\n");
 }
 
 export function workingHint(step: number): string {
@@ -182,7 +191,8 @@ async function waitForHistoryReply(options: {
       const hist = await loadAomiChatHistory(agentId, token);
       const turn = assistantMessagesAfterUser(hist.messages, message);
       const texts = turn.map((m) => m.content.trim());
-      const snapshot = texts.join("\n\n").trim();
+      const finals = texts.filter((text) => !looksLikeInterimThinking(text));
+      const snapshot = (finals.length ? finals : texts).join("\n\n").trim();
       const references = mergeReferences(turn);
       lastReferences = references;
 

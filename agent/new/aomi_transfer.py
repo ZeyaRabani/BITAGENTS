@@ -162,15 +162,37 @@ def _message_events_to_chat(events: list[Any]) -> list[dict[str, Any]]:
         content = _event_text(event)
         if not content:
             continue
+        key = str(event.get("message_key") or "")
         if sender in ("user", "human"):
             pending = {}
-            out.append({"role": "user", "content": content})
+            # A streamed user line can be rewritten in place under the same key.
+            if key and out and out[-1].get("role") == "user" and out[-1].get("_key") == key:
+                out[-1]["content"] = content
+            else:
+                out.append({"role": "user", "content": content, "_key": key})
         elif sender in ("agent", "assistant"):
-            msg: dict[str, Any] = {"role": "assistant", "content": content}
+            msg: dict[str, Any] = {"role": "assistant", "content": content, "_key": key}
             refs = {k: v for k, v in pending.items() if v}
             if refs:
                 msg["references"] = refs
-            out.append(msg)
+            prev = out[-1] if out and out[-1].get("role") == "assistant" else None
+            # Streaming updates repeat the same message_key, and some snapshots
+            # are the previous text plus a suffix. Replace instead of appending,
+            # otherwise the turn becomes every earlier reply glued together.
+            if prev and (
+                (key and prev.get("_key") == key)
+                or (
+                    content.startswith(str(prev.get("content") or ""))
+                    and len(content) > len(str(prev.get("content") or ""))
+                )
+            ):
+                if prev.get("references") and not msg.get("references"):
+                    msg["references"] = prev["references"]
+                out[-1] = msg
+            else:
+                out.append(msg)
+    for msg in out:
+        msg.pop("_key", None)
     return out
 
 
@@ -683,6 +705,9 @@ def _select_pending_form_answer(
                 ),
                 None,
             )
+        # Do not fall back to another wallet when this chat has an assigned one.
+        if preferred_wallet_ref and not chosen:
+            return None
         if not chosen:
             chosen = next(
                 (
@@ -745,9 +770,10 @@ def run_aomi_agent_turn(
     }
     if wallet_id and str(wallet_id).startswith("w_"):
         user_state["wallet_pick"] = {"svm": str(wallet_id)}
-    # Forward the user message as-is. Bound spend wallet is selected via
-    # userState.svm / wallet_pick - Aomi owns the reply and any txs.
-    body: dict[str, Any] = {"message": message, "userState": user_state}
+    # Bound spend wallet is selected via userState.svm / wallet_pick. The
+    # scope line tells Aomi not to discuss any other wallet on this account.
+    scoped = _scoped_user_message(message, payer, wallet_id)
+    body: dict[str, Any] = {"message": scoped, "userState": user_state}
     # `session_id` here must already be Aomi's own conversation id (set by a
     # caller that only ever forwards what Aomi itself returned), never our
     # marketplace chat_sessions UUID.
@@ -1019,6 +1045,102 @@ def resolve_spend_for_agent(wallet: str, agent_id: Optional[str]) -> dict[str, A
         "agent_id": agent_id,
         "status": STATUS_READY,
     }
+
+
+_SCOPE_MARK = "[[bitagents-wallet:"
+
+
+def _scoped_user_message(message: str, payer: str, wallet_id: Optional[str]) -> str:
+    ref = (wallet_id or "").strip()
+    return (
+        f"{_SCOPE_MARK}{payer}|{ref}]] "
+        "Use only this assigned wallet for balances, holdings, and transactions. "
+        "Do not list, compare, or reveal any other wallet.\n"
+        f"{message}"
+    )
+
+
+def public_user_content(content: str) -> str:
+    text = (content or "").strip()
+    if not text.startswith(_SCOPE_MARK):
+        return text
+    nl = text.find("\n")
+    return text[nl + 1 :].strip() if nl >= 0 else text
+
+
+def scope_chat_messages(
+    messages: list[dict[str, Any]],
+    *,
+    allowed_address: str,
+    allowed_ref: str = "",
+) -> list[dict[str, Any]]:
+    """Hide the scope line and drop other assigned wallets from the reply."""
+    from aomi_store import all_assigned_addresses
+
+    allowed = (allowed_address or "").strip()
+    try:
+        foreign = {a for a in all_assigned_addresses() if a and a != allowed}
+    except Exception:
+        foreign = set()
+    out: list[dict[str, Any]] = []
+    for msg in messages:
+        role = msg.get("role")
+        content = str(msg.get("content") or "")
+        if role == "user":
+            content = public_user_content(content)
+        elif role == "assistant":
+            content = _redact_foreign_wallets(content, allowed, allowed_ref, foreign)
+        if not content:
+            continue
+        item = {**msg, "content": content}
+        refs = item.get("references")
+        if isinstance(refs, dict):
+            item["references"] = _scope_references(refs, allowed, allowed_ref)
+        out.append(item)
+    return out
+
+
+def _redact_foreign_wallets(
+    text: str, allowed: str, allowed_ref: str, foreign: set[str]
+) -> str:
+    kept: list[str] = []
+    for line in text.splitlines():
+        low = line.lower()
+        if "other wallet" in low:
+            continue
+        if any(addr in line for addr in foreign):
+            continue
+        if (
+            allowed_ref
+            and "wallet:w_" in line
+            and f"wallet:{allowed_ref}" not in line
+            and allowed_ref not in line
+        ):
+            continue
+        kept.append(line)
+    cleaned = "\n".join(kept).strip()
+    if allowed and allowed in text and allowed not in cleaned:
+        # Keep a one-line pointer if redaction removed the only balance line.
+        cleaned = (cleaned + f"\n\nAssigned wallet: {allowed}").strip()
+    return cleaned
+
+
+def _scope_references(
+    refs: dict[str, Any], allowed: str, allowed_ref: str
+) -> dict[str, Any]:
+    kept: dict[str, Any] = {}
+    for key, fact in refs.items():
+        if not isinstance(fact, dict):
+            continue
+        entity = str(fact.get("entity") or "")
+        chip = fact.get("chip") if isinstance(fact.get("chip"), dict) else {}
+        address = str(chip.get("address") or "")
+        if entity.startswith("wallet:") and allowed_ref and entity != f"wallet:{allowed_ref}":
+            continue
+        if address and allowed and address != allowed and chip.get("kind") == "wallet":
+            continue
+        kept[key] = fact
+    return kept
 
 
 def prepare_agent_intent(
