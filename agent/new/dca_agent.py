@@ -58,8 +58,17 @@ _load_env()
 
 # ─── Config ───────────────────────────────────────────────────────────────────
 
+def _env_bool(name: str, default: str = "false") -> bool:
+    return os.environ.get(name, default).strip().lower() in ("1", "true", "yes", "on")
+
+
 OLLAMA_URL = os.environ.get("OLLAMA_URL", "http://localhost:11434/api/chat")
 MODEL = os.environ.get("OLLAMA_MODEL", "llama3.1")
+DEMO_MODE = _env_bool("DCA_DEMO_MODE", "true")
+DEMO_USER_WALLET = os.environ.get(
+    "DCA_DEMO_USER_WALLET",
+    "DemoDCA1111111111111111111111111111111111",
+)
 
 SOLANA_RPC = os.environ.get(
     "SOLANA_RPC_URL",
@@ -334,6 +343,7 @@ def get_wallet_status() -> dict:
     if not pubkey:
         return {
             "wallet_configured": False,
+            "demo_mode": DEMO_MODE,
             "cluster": SOLANA_CLUSTER,
             "rpc_url": SOLANA_RPC,
             "mainnet": _is_mainnet(),
@@ -351,6 +361,7 @@ def get_wallet_status() -> dict:
             "mainnet": _is_mainnet(),
             "jupiter_swaps": _is_mainnet(),
             "solders_installed": HAS_SOLDERS,
+            "demo_mode": DEMO_MODE,
         }
     except Exception as e:
         return {"wallet_configured": True, "pubkey": pubkey, "error": str(e)}
@@ -401,6 +412,40 @@ def get_jupiter_quote(
     slippage_bps = int(slippage_bps)
 
     if not _is_mainnet():
+        if DEMO_MODE:
+            demo_prices = {
+                "SOL": 145.0,
+                "WSOL": 145.0,
+                "USDC": 1.0,
+                "USDT": 1.0,
+                "JUP": 0.55,
+                "BONK": 0.000014,
+                "WIF": 1.85,
+                "RAY": 2.2,
+                "ORCA": 2.75,
+                "PYTH": 0.19,
+                "JTO": 2.4,
+                "RENDER": 4.7,
+            }
+            inp = resolve_token(input_token)
+            out = resolve_token(output_token)
+            if "error" in inp:
+                return inp
+            if "error" in out:
+                return out
+            input_price = demo_prices.get(inp["symbol"], 1.0)
+            output_price = demo_prices.get(out["symbol"], 1.0)
+            estimated = (amount * input_price / output_price) * 0.997
+            return {
+                "input_token": inp["symbol"],
+                "output_token": out["symbol"],
+                "input_amount": amount,
+                "estimated_output": round(estimated, 8),
+                "price_impact_pct": "0.00",
+                "slippage_bps": slippage_bps,
+                "simulated": True,
+                "note": "Demo devnet quote. Jupiter token swaps require mainnet.",
+            }
         return {
             "error": "Jupiter quotes require mainnet RPC. Current cluster is devnet.",
             "hint": "Set SOLANA_RPC_URL to a mainnet endpoint for token swaps.",
@@ -1076,6 +1121,15 @@ def analyze_dca_timing(output_token: str, lookback_days: int = 7) -> dict:
             "dca_note":              "Regular DCA smooths volatility — frequency depends on your horizon, not short-term trend.",
         }
     except Exception as e:
+        if DEMO_MODE:
+            return {
+                "token": tok["symbol"],
+                "lookback_days": lookback_days,
+                "current_price_usd": None,
+                "trend": "demo",
+                "simulated": True,
+                "dca_note": "Live price API unavailable, but DCA frequency can still be tested in demo mode.",
+            }
         return {"error": str(e)}
 
 
@@ -1514,6 +1568,190 @@ def execute_tool(tool_name: str, tool_args: dict, user_wallet: Optional[str] = N
         return json.dumps({"error": str(e)})
 
 
+
+
+
+def _first_json(result: str) -> dict:
+    try:
+        parsed = json.loads(result)
+        return parsed if isinstance(parsed, dict) else {"value": parsed}
+    except Exception:
+        return {"raw": result}
+
+
+def _fallback_wallet(user_wallet: Optional[str]) -> str:
+    return (user_wallet or DEMO_USER_WALLET).strip()
+
+
+def _record_local_action(actions: list[dict[str, Any]], tool: str, args: dict, user_wallet: Optional[str]) -> dict:
+    result = execute_tool(tool, args, user_wallet=user_wallet)
+    actions.append({"tool": tool, "args": args, "result": result})
+    return _first_json(result)
+
+
+def _extract_plan_id(text: str) -> Optional[str]:
+    patterns = (
+        r"\bplan\s+([a-zA-Z0-9_-]{4,})",
+        r"\b([a-f0-9]{8})\b",
+        r"`([a-zA-Z0-9_-]{4,})`",
+    )
+    for pattern in patterns:
+        match = re.search(pattern, text, re.IGNORECASE)
+        if match:
+            return match.group(1)
+    return None
+
+
+def _extract_interval(text: str) -> str:
+    lower = text.lower()
+    every = re.search(r"\bevery\s+([a-z0-9_ -]+?)(?:,|\s+budget|\s+with|\s+for|$)", lower)
+    raw = every.group(1).strip() if every else ""
+    aliases = {
+        "day": "daily",
+        "daily": "daily",
+        "1 day": "daily",
+        "hour": "hourly",
+        "hourly": "hourly",
+        "week": "weekly",
+        "weekly": "weekly",
+    }
+    if raw:
+        return aliases.get(raw, raw.replace("-", "_"))
+    if "daily" in lower or "per day" in lower:
+        return "daily"
+    if "hourly" in lower:
+        return "hourly"
+    if "weekly" in lower:
+        return "weekly"
+    return "daily"
+
+
+def _extract_create_args(text: str, user_wallet: Optional[str]) -> Optional[dict]:
+    match = re.search(
+        r"(?:dca|buy)\s+\$?\s*([0-9]+(?:\.[0-9]+)?)\s+([a-zA-Z]{2,8})\s+(?:into|to|worth\s+of)\s+([a-zA-Z]{2,10})",
+        text,
+        re.IGNORECASE,
+    )
+    if not match:
+        return None
+    amount = float(match.group(1))
+    input_token = match.group(2).upper()
+    output_token = match.group(3).upper()
+    budget_match = re.search(r"\bbudget\s+\$?\s*([0-9]+(?:\.[0-9]+)?)", text, re.IGNORECASE)
+    max_match = re.search(r"\b(\d+)\s+(?:buys|executions|runs)\b", text, re.IGNORECASE)
+    args = {
+        "user_wallet": _fallback_wallet(user_wallet),
+        "input_token": input_token,
+        "output_token": output_token,
+        "amount_per_buy": amount,
+        "interval": _extract_interval(text),
+        "slippage_bps": 100,
+        "start_immediately": False,
+    }
+    if budget_match:
+        args["total_budget"] = float(budget_match.group(1))
+    if max_match:
+        args["max_executions"] = int(max_match.group(1))
+    return args
+
+
+def _format_plan_summary(plan: dict) -> str:
+    plan_data = plan.get("plan", plan)
+    plan_id = plan_data.get("id")
+    amount = plan_data.get("amount_per_buy")
+    input_token = plan_data.get("input_token")
+    output_token = plan_data.get("output_token")
+    interval = plan_data.get("interval")
+    return (
+        f"Created DCA plan `{plan_id}`: spend **{amount} {input_token}** "
+        f"to buy **{output_token}** every **{interval}**."
+    )
+
+def run_local_agent_with_actions(
+    user_input: str,
+    conversation_history: list,
+    user_wallet: Optional[str] = None,
+    unavailable: str = "",
+) -> tuple[str, list, list[dict[str, Any]]]:
+    # Deterministic DCA assistant used when Ollama is not available.
+    actions: list[dict[str, Any]] = []
+    prompt = user_input.strip()
+    effective_wallet = _fallback_wallet(user_wallet)
+    history_prompt = prompt if user_wallet else f"[Demo user wallet: {effective_wallet}]\n{prompt}"
+    conversation_history.append({"role": "user", "content": history_prompt})
+    lower = prompt.lower()
+    prefix = "Running in local DCA fallback mode because Ollama is unavailable. " if unavailable else ""
+
+    if any(word in lower for word in ("wallet", "balance", "status", "deposit")):
+        status = _record_local_action(actions, "get_wallet_status", {}, effective_wallet)
+        _record_local_action(actions, "get_user_deposit_balance", {"user_wallet": effective_wallet}, effective_wallet)
+        reply = (
+            f"{prefix}Wallet status checked. Cluster: **{status.get("cluster")}**. "
+            f"Demo mode: **{status.get("demo_mode", False)}**. "
+            "Available balances are shown in the action panel. Not financial advice. DYOR."
+        )
+        conversation_history.append({"role": "assistant", "content": reply})
+        return reply, conversation_history, actions
+
+    if "list" in lower and "plan" in lower:
+        plans = _record_local_action(actions, "list_dca_plans", {}, effective_wallet)
+        count = plans.get("count", 0)
+        reply = f"{prefix}You have **{count}** DCA plan(s). Details are in the action panel. Not financial advice. DYOR."
+        conversation_history.append({"role": "assistant", "content": reply})
+        return reply, conversation_history, actions
+
+    if any(word in lower for word in ("pause", "resume", "cancel")) and "plan" in lower:
+        plan_id = _extract_plan_id(prompt)
+        action_word = "pause" if "pause" in lower else "resume" if "resume" in lower else "cancel"
+        if not plan_id:
+            reply = f"{prefix}Tell me the plan id to {action_word}. Not financial advice. DYOR."
+        else:
+            result = _record_local_action(actions, "update_dca_plan_status", {"plan_id": plan_id, "action": action_word}, effective_wallet)
+            reply = f"{prefix}Plan `{plan_id}` update result: **{result.get("status", result.get("error", "done"))}**. Not financial advice. DYOR."
+        conversation_history.append({"role": "assistant", "content": reply})
+        return reply, conversation_history, actions
+
+    if any(word in lower for word in ("execute", "run now")) and "plan" in lower:
+        plan_id = _extract_plan_id(prompt)
+        dry_run = "dry" in lower or (DEMO_MODE and "live" not in lower and "real" not in lower)
+        if not plan_id:
+            reply = f"{prefix}Tell me the plan id to execute. Use `dry run` to preview safely. Not financial advice. DYOR."
+        else:
+            result = _record_local_action(actions, "execute_dca_now", {"plan_id": plan_id, "dry_run": dry_run}, effective_wallet)
+            mode = "dry run" if dry_run else "execution"
+            if result.get("execution_failed") or result.get("error"):
+                reply = f"{prefix}{mode.title()} for plan `{plan_id}` returned an error. See the action panel. Not financial advice. DYOR."
+            else:
+                reply = f"{prefix}{mode.title()} for plan `{plan_id}` finished. See the action panel for details. Not financial advice. DYOR."
+        conversation_history.append({"role": "assistant", "content": reply})
+        return reply, conversation_history, actions
+
+    create_args = _extract_create_args(prompt, user_wallet)
+    if create_args:
+        plan = _record_local_action(actions, "create_dca_plan", create_args, effective_wallet)
+        if plan.get("error"):
+            reply = f"{prefix}I could not create the DCA plan: `{plan["error"]}` Not financial advice. DYOR."
+        else:
+            reply = f"{prefix}{_format_plan_summary(plan)} Not financial advice. DYOR."
+        conversation_history.append({"role": "assistant", "content": reply})
+        return reply, conversation_history, actions
+
+    token_match = re.search(r"\b(SOL|USDC|USDT|JUP|BONK|WIF|RAY|ORCA|PYTH|JTO|RENDER|WSOL)\b", prompt, re.IGNORECASE)
+    if "analy" in lower and token_match:
+        token = token_match.group(1).upper()
+        _record_local_action(actions, "analyze_dca_timing", {"output_token": token, "lookback_days": 7}, effective_wallet)
+        reply = f"{prefix}Analyzed **{token}** for DCA timing. See the action panel. Not financial advice. DYOR."
+        conversation_history.append({"role": "assistant", "content": reply})
+        return reply, conversation_history, actions
+
+    reply = (
+        f"{prefix}I can help with: `Check my wallet status`, `List my DCA plans`, "
+        "`DCA $10 USDC into JUP every day, budget $300`, or "
+        "`Execute plan <id> now (dry run)`. Not financial advice. DYOR."
+    )
+    conversation_history.append({"role": "assistant", "content": reply})
+    return reply, conversation_history, actions
+
 def run_agent_with_actions(
     user_input: str,
     conversation_history: list,
@@ -1528,8 +1766,17 @@ def run_agent_with_actions(
     messages = [{"role": "system", "content": SYSTEM_PROMPT}] + conversation_history
 
     for i in range(12):
-        response   = call_ollama(messages)
-        message    = response["message"]
+        try:
+            response = call_ollama(messages)
+        except requests.exceptions.RequestException as exc:
+            conversation_history.pop()
+            return run_local_agent_with_actions(
+                user_input,
+                conversation_history,
+                user_wallet=user_wallet,
+                unavailable=str(exc),
+            )
+        message = response["message"]
         tool_calls = message.get("tool_calls", [])
 
         if not tool_calls:

@@ -8,6 +8,7 @@ so DCA plans cannot spend more than each user has deposited.
 from __future__ import annotations
 
 import json
+import os
 import threading
 import uuid
 from datetime import datetime, timezone
@@ -268,6 +269,11 @@ def get_user_balances(user_wallet: str) -> dict[str, Any]:
         token = row.get("token", "SOL")
         deposited[token] = round(deposited.get(token, 0.0) + float(row.get("amount") or 0), 9)
 
+    demo_mode = os.environ.get("DCA_DEMO_MODE", "true").strip().lower() in ("1", "true", "yes", "on")
+    if demo_mode and not deposited:
+        deposited["SOL"] = float(os.environ.get("DCA_DEMO_SOL_BALANCE", "2.5"))
+        deposited["USDC"] = float(os.environ.get("DCA_DEMO_USDC_BALANCE", "500"))
+
     usage = _user_plan_usage(user_wallet)
     tokens = sorted(set(deposited) | set(usage))
     breakdown = []
@@ -290,6 +296,7 @@ def get_user_balances(user_wallet: str) -> dict[str, Any]:
         "user_wallet": user_wallet,
         "balances": breakdown,
         "agent_wallet": get_wallet_pubkey(),
+        "demo_mode": demo_mode,
     }
 
 

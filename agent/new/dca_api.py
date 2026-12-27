@@ -27,8 +27,10 @@ from deposit_ledger import (
     verify_and_record_deposit,
 )
 from dca_agent import (
+    DEMO_MODE,
     JUPITER_BUILD_API,
     MODEL,
+    OLLAMA_URL,
     SCHEDULER_POLL_SECONDS,
     SOLANA_CLUSTER,
     SOLANA_RPC,
@@ -39,6 +41,12 @@ from dca_agent import (
 
 API_HOST = os.environ.get("DCA_API_HOST", "127.0.0.1")
 API_PORT = int(os.environ.get("DCA_API_PORT", "8765"))
+ENABLE_SCHEDULER = os.environ.get("DCA_ENABLE_SCHEDULER", "false").strip().lower() in (
+    "1",
+    "true",
+    "yes",
+    "on",
+)
 
 app = FastAPI(title="BIT Agents DCA API", version="1.0.0")
 
@@ -75,8 +83,20 @@ class DepositVerifyRequest(BaseModel):
 
 @app.on_event("startup")
 def _startup() -> None:
+    if not ENABLE_SCHEDULER:
+        print("  DCA scheduler disabled. Set DCA_ENABLE_SCHEDULER=true to run due plans.")
+        return
     if start_scheduler():
-        print(f"  ⏱️  DCA scheduler started (every {SCHEDULER_POLL_SECONDS}s)")
+        print(f"  DCA scheduler started (every {SCHEDULER_POLL_SECONDS}s)")
+
+
+def _ollama_available() -> bool:
+    try:
+        tags_url = OLLAMA_URL.replace("/api/chat", "/api/tags")
+        response = requests.get(tags_url, timeout=0.75)
+        return response.ok
+    except requests.RequestException:
+        return False
 
 
 @app.get("/health")
@@ -91,6 +111,9 @@ def health() -> dict[str, Any]:
         "jupiter_api": JUPITER_BUILD_API,
         "wallet": wallet or None,
         "wallet_configured": bool(wallet),
+        "demo_mode": DEMO_MODE,
+        "scheduler_enabled": ENABLE_SCHEDULER,
+        "ollama_available": _ollama_available(),
         "agent_wallet": agent_info.get("agent_wallet"),
         "supported_deposit_tokens": agent_info.get("supported_tokens", []),
     }

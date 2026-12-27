@@ -17,6 +17,9 @@ export type DcaAgentHealth = {
   rpc: string;
   wallet: string | null;
   wallet_configured: boolean;
+  demo_mode?: boolean;
+  scheduler_enabled?: boolean;
+  ollama_available?: boolean;
   detail?: string;
 };
 

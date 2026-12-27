@@ -163,8 +163,10 @@ export function DcaAgentConsole() {
           id: "welcome",
           role: "assistant",
           content: h
-            ? `Connected to local DCA agent (**${h.model}** · **${h.cluster}**). Ask me to check your wallet, create plans, or manage DCA schedules.`
-            : "DCA agent API is offline. Start it locally:\n\n`cd agent/new`\n`python dca_api.py`\n\nAlso ensure Ollama is running (`ollama serve`).",
+            ? h.ollama_available
+              ? `Connected to local DCA agent (**${h.model}** · **${h.cluster}**). Ask me to check your wallet, create plans, or manage DCA schedules.`
+              : `Connected to local DCA fallback (**${h.cluster}** · demo mode ${h.demo_mode ? "on" : "off"}). Ollama is not running, so I can still create, list, and dry-run DCA plans with deterministic local commands.`
+            : "DCA agent API is offline. Start it locally:\n\n`cd agent/new`\n`python dca_api.py`",
         },
       ]);
     });
@@ -248,7 +250,7 @@ export function DcaAgentConsole() {
           {agentOnline ? "API online" : "API offline"}
         </span>
         <span>·</span>
-        <span>{health?.model ?? DCA_AGENT.model}</span>
+        <span>{health?.ollama_available === false ? "local fallback" : health?.model ?? DCA_AGENT.model}</span>
         <span>·</span>
         <span>{cluster}</span>
         {health?.wallet && (

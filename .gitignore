@@ -13,3 +13,10 @@ pnpm-debug.log*
 venv
 temp
 __pycache__
+.venv
+.venv-*
+agent/new/.venv*
+agent/new/user_deposits.json
+
+agent/new/local_dca_plans.json
+agent/new/local_user_deposits.json
